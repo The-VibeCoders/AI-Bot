@@ -1,0 +1,51 @@
+[project]
+name = "doremon-ai"
+version = "3.0.0"
+description = "Modular local-first AI engine with pluggable LLM providers, RAG, PDF generation, image studio, and coding agent."
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pydantic",
+    "pydantic-settings",
+    "httpx",
+    "requests",
+    "beautifulsoup4",
+    "python-multipart",
+    "cryptography",
+    "ollama",
+    "openai",
+    "anthropic",
+    "google-genai",
+    "mistralai",
+    "cohere",
+    "ddgs",
+]
+
+[project.optional-dependencies]
+rag = [
+    "chromadb",
+    "pypdf",
+    "pymupdf",
+    "numpy",
+]
+images = [
+    "torch",
+    "diffusers",
+    "transformers",
+    "accelerate",
+    "pillow",
+    "huggingface_hub",
+]
+dev = [
+    "pytest",
+    "ruff",
+]
+all = [
+    "doremon-ai[rag,images]",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"

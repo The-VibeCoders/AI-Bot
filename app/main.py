@@ -11,6 +11,8 @@ from pydantic import BaseModel
 
 from app.core.agent import LocalDoremonMaster
 from app.core.config import ALLOWED_ORIGINS, BASE_DIR, HOST, IMAGES_DIR, LOCAL_USER, PDFS_DIR, PORT
+from app.core.logging_config import get_logger, setup_logging
+from app.core.modules import get_enabled_modules, is_module_enabled, require_module
 from app.core.providers import key_store
 from app.core.providers.base import sanitize_error
 from app.core.security import get_current_user_id, is_valid_session_id, resolve_within, safe_filename
@@ -19,6 +21,9 @@ from app.services import pdf_preview
 import httpx
 import re
 import threading
+
+setup_logging()
+logger = get_logger("main")
 
 app = FastAPI(title="Doremon Local AI Modular", version="3.0")
 
@@ -35,7 +40,44 @@ app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), na
 
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(BASE_DIR, "static", "index.html"))
+    return FileResponse(
+        os.path.join(BASE_DIR, "static", "index.html"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/health")
+def health():
+    enabled = sorted(get_enabled_modules())
+    ollama_ok = False
+    try:
+        r = httpx.get("http://127.0.0.1:11434/api/tags", timeout=1.0)
+        ollama_ok = r.status_code == 200
+    except Exception:
+        ollama_ok = False
+
+    cuda_available = False
+    vram_gb = 0.0
+    if bot._img_service is not None:
+        cuda_available = bot._img_service.device == "cuda"
+        vram_gb = round(bot._img_service.vram_gb, 2)
+
+    chromadb_records = 0
+    if is_module_enabled("rag"):
+        try:
+            chromadb_records = bot.db.collection.count()
+        except Exception:
+            chromadb_records = 0
+
+    return {
+        "status": "ok",
+        "enabled_modules": enabled,
+        "chromadb_records": chromadb_records,
+        "ollama_reachable": ollama_ok,
+        "cuda_available": cuda_available,
+        "vram_gb": vram_gb,
+        "configured_providers": [p["name"] for p in bot.provider_manager.list_providers()],
+    }
 
 class ModelAddRequest(BaseModel):
     model_id: str
@@ -338,7 +380,7 @@ class AIEditRequest(BaseModel):
     seed: int | None = None
     high_quality: bool = True
 
-@app.post("/image/upload")
+@app.post("/image/upload", dependencies=[Depends(require_module("images"))])
 async def upload_image(file: UploadFile = File(...), user_id: str = Depends(get_current_user_id)):
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in image_editor.SUPPORTED_FORMATS:
@@ -350,7 +392,7 @@ async def upload_image(file: UploadFile = File(...), user_id: str = Depends(get_
 
     return {"success": True, "filepath": tmp_path, "filename": file.filename}
 
-@app.post("/image/edit")
+@app.post("/image/edit", dependencies=[Depends(require_module("images"))])
 def edit_image(req: ImageEditRequest, user_id: str = Depends(get_current_user_id)):
     if not req.filepath:
         return {"success": False, "message": "filepath required"}
@@ -396,7 +438,7 @@ def edit_image(req: ImageEditRequest, user_id: str = Depends(get_current_user_id
         return {"success": True, "filepath": result}
     return {"success": False, "message": "Edit failed"}
 
-@app.post("/image/ai-edit")
+@app.post("/image/ai-edit", dependencies=[Depends(require_module("images"))])
 def ai_edit_image(req: AIEditRequest, user_id: str = Depends(get_current_user_id)):
     safe_path = _validate_image_filepath(req.filepath)
     msg, filename = bot.img_service.edit_image(safe_path, req.prompt, req.strength, req.seed, req.high_quality)
@@ -406,7 +448,7 @@ class DrawRequest(BaseModel):
     prompt: str
     seed: int | None = None
 
-@app.post("/draw")
+@app.post("/draw", dependencies=[Depends(require_module("images"))])
 def draw_image(req: DrawRequest, user_id: str = Depends(get_current_user_id)):
     msg, filename = bot.draw(req.prompt, req.seed)
     return {"success": bool(filename), "message": msg, "filename": filename}
@@ -433,7 +475,7 @@ class PdfGenerateRequest(BaseModel):
     filename: str | None = None
 
 
-@app.post("/pdf/generate")
+@app.post("/pdf/generate", dependencies=[Depends(require_module("pdf_gen"))])
 def generate_pdf_route(req: PdfGenerateRequest, user_id: str = Depends(get_current_user_id)):
     msg, filename = bot.create_pdf(req.title, req.content, req.filename)
     return {
@@ -444,7 +486,7 @@ def generate_pdf_route(req: PdfGenerateRequest, user_id: str = Depends(get_curre
     }
 
 
-@app.get("/pdfs/{filename}")
+@app.get("/pdfs/{filename}", dependencies=[Depends(require_module("pdf_gen"))])
 def get_generated_pdf(filename: str):
     try:
         clean = safe_filename(filename)
@@ -457,13 +499,13 @@ def get_generated_pdf(filename: str):
         return FileResponse(filepath, media_type="application/pdf", filename=clean)
     raise HTTPException(status_code=404, detail="PDF not found")
 
-@app.get("/memory/stats")
+@app.get("/memory/stats", dependencies=[Depends(require_module("rag"))])
 def memory_stats(user_id: str = Depends(get_current_user_id)):
     records = bot.db.collection.get(where={"user_id": user_id})
     count = len(records.get("ids", [])) if records else 0
     return {"total_records": count}
 
-@app.delete("/memory/wipe")
+@app.delete("/memory/wipe", dependencies=[Depends(require_module("rag"))])
 def wipe_memory(user_id: str = Depends(get_current_user_id)):
     bot.db.clear(user_id=user_id)
     return {"message": "Memory wiped for your account."}
@@ -474,24 +516,46 @@ def clear_context(session_id: str = Query(None), user_id: str = Depends(get_curr
         session_id = None
     sid = session_id or bot.get_active_session(user_id)
     bot._get_stm(user_id, sid).clear()
+    state = bot._get_user_state(user_id)
+    if sid in state["sessions"]:
+        state["sessions"][sid]["summary"] = ""
     bot.save_session(user_id, sid, force=True)
     return {"message": "Context cleared."}
 
-@app.get("/memory/recent")
+@app.get("/memory/recent", dependencies=[Depends(require_module("rag"))])
 def get_recent_memories(limit: int = 10, user_id: str = Depends(get_current_user_id)):
     memories = bot.db.get_recent(user_id=user_id, limit=limit)
     return {"memories": memories}
 
+
+class FactCreateRequest(BaseModel):
+    content: str
+    scope: str = "global"
+
+
+@app.get("/memory/facts")
+def list_facts(scope: str | None = Query(None), user_id: str = Depends(get_current_user_id)):
+    return {"facts": bot.get_facts(user_id, scope=scope)}
+
+
+@app.post("/memory/facts")
+def create_fact(req: FactCreateRequest, user_id: str = Depends(get_current_user_id)):
+    fact = bot.add_fact(user_id, req.content, scope=req.scope)
+    if not fact:
+        raise HTTPException(status_code=400, detail="Fact content is required")
+    return {"fact": fact}
+
+
+@app.delete("/memory/facts/{fact_id}")
+def delete_fact(fact_id: str, user_id: str = Depends(get_current_user_id)):
+    ok = bot.delete_fact(user_id, fact_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Fact not found")
+    return {"message": "Fact deleted"}
+
 @app.get("/sessions")
 def get_sessions(user_id: str = Depends(get_current_user_id)):
-    sessions = []
-    user_dir = os.path.join(BASE_DIR, "sessions", user_id)
-    if os.path.exists(user_dir):
-        for f in os.listdir(user_dir):
-            if f.endswith(".json"):
-                with open(os.path.join(user_dir, f)) as file:
-                    sessions.append(json.load(file))
-    sessions.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+    sessions = bot.list_sessions(user_id)
     return {"sessions": sessions, "active_id": bot.get_active_session(user_id)}
 
 @app.post("/sessions/new")
@@ -526,10 +590,7 @@ def load_session(session_id: str, user_id: str = Depends(get_current_user_id)):
 def delete_session(session_id: str, user_id: str = Depends(get_current_user_id)):
     if not is_valid_session_id(session_id):
         raise HTTPException(status_code=400, detail="Invalid session ID")
-    user_dir = os.path.join(BASE_DIR, "sessions", user_id)
-    filepath = resolve_within(user_dir, os.path.join(user_dir, f"{session_id}.json"))
-    if os.path.isfile(filepath):
-        os.remove(filepath)
+    if bot.delete_session(user_id, session_id):
         return {"message": "Session deleted"}
     return {"message": "Session not found"}
 
@@ -558,31 +619,31 @@ def switch_personality(personality_id: str = Query(...)):
     msg = bot.set_personality(LOCAL_USER, personality_id)
     return {"message": msg}
 
-@app.get("/work-dir")
+@app.get("/work-dir", dependencies=[Depends(require_module("coding_agent"))])
 def get_work_dir():
     return {"work_dir": bot.get_work_dir(LOCAL_USER)}
 
-@app.post("/work-dir/set")
+@app.post("/work-dir/set", dependencies=[Depends(require_module("coding_agent"))])
 def set_work_dir(req: SetWorkDirRequest):
     msg = bot.set_work_dir(LOCAL_USER, req.path)
     return {"message": msg}
 
-@app.post("/git/undo")
+@app.post("/git/undo", dependencies=[Depends(require_module("coding_agent"))])
 def git_undo():
     msg = bot.git_undo(LOCAL_USER)
     return {"message": msg}
 
-@app.post("/git/redo")
+@app.post("/git/redo", dependencies=[Depends(require_module("coding_agent"))])
 def git_redo():
     msg = bot.git_redo(LOCAL_USER)
     return {"message": msg}
 
-@app.get("/projects")
+@app.get("/projects", dependencies=[Depends(require_module("coding_agent"))])
 def get_projects():
     projects = bot.get_recent_projects(LOCAL_USER)
     return {"projects": projects}
 
-@app.post("/projects/switch")
+@app.post("/projects/switch", dependencies=[Depends(require_module("coding_agent"))])
 def switch_project(req: SwitchProjectRequest):
     projects = bot.get_recent_projects(LOCAL_USER)
     target = next((p for p in projects if p.get("id") == req.project_id), None)
@@ -591,12 +652,12 @@ def switch_project(req: SwitchProjectRequest):
     msg = bot.set_work_dir(LOCAL_USER, target["path"])
     return {"message": msg, "path": target["path"]}
 
-@app.delete("/projects/{project_id}")
+@app.delete("/projects/{project_id}", dependencies=[Depends(require_module("coding_agent"))])
 def delete_project(project_id: str):
     bot.remove_recent_project(LOCAL_USER, project_id)
     return {"message": "Project removed from recent list"}
 
-@app.post("/approve/{req_id}")
+@app.post("/approve/{req_id}", dependencies=[Depends(require_module("coding_agent"))])
 def approve_tool(req_id: str, req: ApproveRequest):
     if not bot.approve_tool(req_id, req.approved):
         raise HTTPException(status_code=404, detail="Approval request not found or expired")

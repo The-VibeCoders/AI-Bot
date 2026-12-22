@@ -14,6 +14,7 @@ venv/
 env/
 
 # Runtime data & generated files
+data/
 sessions/
 projects/
 chroma_db/

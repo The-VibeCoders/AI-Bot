@@ -18,8 +18,15 @@ from app.core.config import (
     SESSIONS_DIR,
     STM_WINDOW,
 )
-from app.core.database import ChromaMemoryDB
+from app.core.logging_config import get_logger
+from app.core.memory_manager import (
+    compress_session_summary,
+    extract_explicit_fact,
+    should_embed_chat_turn,
+)
+from app.core.modules import is_module_enabled
 from app.core.project_map import build_project_map
+from app.core.storage import SQLiteStore
 from app.core.understanding import (
     plan_turn,
     repair_and_parse_json,
@@ -29,29 +36,63 @@ from app.core.understanding import (
 from app.utils.compat import embed_or_none
 from app.services.scraper_service import fetch_page_text, get_web_context
 from app.utils.search_intent import is_explicit_web_search, should_auto_search
-from app.services.pdf_service import (
-    cache_extracted_text,
-    extract_pdf_text,
-    ingest_pdf,
-    ingest_pdf_detailed,
-    load_cached_text,
-    render_pdf_pages,
-    select_relevant_chunks,
-)
-from app.services.image_service import ImageService
-from app.services.pdf_gen_service import generate_pdf
 from app.utils.image_intent import extract_image_prompt
 from app.core.providers.manager import ProviderManager
 from app.core.providers.base import ProviderError, CONTEXT_LENGTH_EXCEEDED, sanitize_error
 from app.core.security import is_valid_session_id, resolve_within
 from app.personalities.registry import PersonalityRegistry
 
+logger = get_logger("agent")
+
+
+class _NullCollection:
+    def count(self):
+        return 0
+
+    def get(self, *args, **kwargs):
+        return {"ids": [], "documents": [], "metadatas": []}
+
+
+class _NullMemoryDB:
+    """No-op vector store used when the 'rag' module is disabled."""
+    collection = _NullCollection()
+
+    def remember(self, *args, **kwargs):
+        return None
+
+    def batch_save(self, *args, **kwargs):
+        return None
+
+    def recall(self, *args, **kwargs):
+        return ""
+
+    def recall_by_session(self, *args, **kwargs):
+        return ""
+
+    def clear(self, *args, **kwargs):
+        return None
+
+    def get_recent(self, *args, **kwargs):
+        return []
+
+    def has_file_hash(self, *args, **kwargs):
+        return False
+
+    def delete_by_metadata(self, *args, **kwargs):
+        return None
+
+    @property
+    def msg_count(self):
+        return 0
+
 
 class LocalDoremonMaster:
-    def __init__(self):
+    def __init__(self, db_path: str | None = None):
         self.bot_name = "Doremon"
-        self.db = ChromaMemoryDB()
-        self.img_service = ImageService()
+        self._db = None
+        self._img_service = None
+        self.store = SQLiteStore(db_path=db_path)
+        self.store.migrate_from_json(SESSIONS_DIR, PROJECTS_DIR)
         self.provider_manager = ProviderManager()
         self.pending_approvals = {}
         self._approval_lock = threading.Lock()
@@ -68,11 +109,38 @@ class LocalDoremonMaster:
         PersonalityRegistry.discover()
         atexit.register(self._shutdown)
 
+    @property
+    def db(self):
+        if self._db is None:
+            if not is_module_enabled("rag"):
+                self._db = _NullMemoryDB()
+            else:
+                from app.core.database import ChromaMemoryDB
+                self._db = ChromaMemoryDB()
+        return self._db
+
+    @db.setter
+    def db(self, value):
+        self._db = value
+
+    @property
+    def img_service(self):
+        if self._img_service is None:
+            if not is_module_enabled("images"):
+                raise RuntimeError("Module 'images' is disabled in this package.")
+            from app.services.image_service import ImageService
+            self._img_service = ImageService()
+        return self._img_service
+
+    @img_service.setter
+    def img_service(self, value):
+        self._img_service = value
+
     def _init_user(self, user_id: str):
         if user_id not in self.users_state:
             new_session_id = uuid.uuid4().hex
             self.users_state[user_id] = {
-                "sessions": {new_session_id: {"messages": [], "attachments": []}},
+                "sessions": {new_session_id: {"messages": [], "attachments": [], "summary": ""}},
                 "active_session": new_session_id,
                 "model": "llama3.2",
                 "personality": "standard",
@@ -82,21 +150,16 @@ class LocalDoremonMaster:
             self._load_user_sessions(user_id)
 
     def _load_user_sessions(self, user_id: str):
-        user_dir = os.path.join(SESSIONS_DIR, user_id)
-        os.makedirs(user_dir, exist_ok=True)
-        for f in os.listdir(user_dir):
-            if f.endswith(".json"):
-                filepath = os.path.join(user_dir, f)
-                try:
-                    with open(filepath, "r", encoding="utf-8") as file:
-                        data = json.load(file)
-                        sid = data["id"]
-                        self.users_state[user_id]["sessions"][sid] = {
-                            "messages": data.get("messages", []),
-                            "attachments": data.get("attachments", [])
-                        }
-                except Exception:
-                    pass
+        store = getattr(self, "store", None)
+        if store is None:
+            return
+        for data in store.list_sessions(user_id):
+            sid = data["id"]
+            self.users_state[user_id]["sessions"][sid] = {
+                "messages": data.get("messages", []),
+                "attachments": data.get("attachments", []),
+                "summary": data.get("summary", ""),
+            }
 
     def _get_user_state(self, user_id: str):
         self._init_user(user_id)
@@ -168,21 +231,46 @@ class LocalDoremonMaster:
             json.dump(projects, f, indent=2)
 
     def get_recent_projects(self, user_id: str) -> list:
-        return self._load_projects(user_id)
+        store = getattr(self, "store", None)
+        return store.list_projects(user_id) if store else self._load_projects(user_id)
 
     def record_project_use(self, user_id: str, path: str):
-        projects = self._load_projects(user_id)
         now = time.time()
         name = os.path.basename(os.path.normpath(path))
         pid = uuid.uuid5(uuid.NAMESPACE_DNS, path.lower()).hex
+        store = getattr(self, "store", None)
+        if store:
+            store.record_project(user_id, pid, name, path, now)
+            return
+        projects = self._load_projects(user_id)
         projects = [p for p in projects if p.get("id") != pid]
         projects.insert(0, {"id": pid, "name": name, "path": path, "timestamp": now})
         self._save_projects(user_id, projects[:10])
 
     def remove_recent_project(self, user_id: str, project_id: str):
+        store = getattr(self, "store", None)
+        if store:
+            store.remove_project(user_id, project_id)
+            return
         projects = self._load_projects(user_id)
         projects = [p for p in projects if p.get("id") != project_id]
         self._save_projects(user_id, projects)
+
+    # ── Fact Memory CRUD ─────────────────────────────────────────────
+
+    def get_facts(self, user_id: str, scope: str | None = None) -> list[dict]:
+        store = getattr(self, "store", None)
+        return store.list_facts(user_id, scope=scope) if store else []
+
+    def add_fact(self, user_id: str, content: str, scope: str = "global") -> dict | None:
+        store = getattr(self, "store", None)
+        if not store or not content or not content.strip():
+            return None
+        return store.add_fact(user_id, content, scope=scope)
+
+    def delete_fact(self, user_id: str, fact_id: str) -> bool:
+        store = getattr(self, "store", None)
+        return store.delete_fact(user_id, fact_id) if store else False
 
     def approve_tool(self, req_id: str, approved: bool) -> bool:
         with self._approval_lock:
@@ -252,6 +340,35 @@ class LocalDoremonMaster:
         except Exception as e:
             return f"[ERROR] git_status: {e}"
 
+    def list_sessions(self, user_id: str) -> list[dict]:
+        store = getattr(self, "store", None)
+        if store:
+            return store.list_sessions(user_id)
+        sessions = []
+        user_dir = os.path.join(SESSIONS_DIR, user_id)
+        if os.path.exists(user_dir):
+            for f in os.listdir(user_dir):
+                if f.endswith(".json"):
+                    with open(os.path.join(user_dir, f), "r", encoding="utf-8") as file:
+                        sessions.append(json.load(file))
+        sessions.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+        return sessions
+
+    def delete_session(self, user_id: str, session_id: str) -> bool:
+        if not is_valid_session_id(session_id):
+            return False
+        state = self._get_user_state(user_id)
+        state["sessions"].pop(session_id, None)
+        store = getattr(self, "store", None)
+        if store:
+            return store.delete_session(user_id, session_id)
+        user_dir = os.path.join(SESSIONS_DIR, user_id)
+        filepath = resolve_within(user_dir, os.path.join(user_dir, f"{session_id}.json"))
+        if os.path.isfile(filepath):
+            os.remove(filepath)
+            return True
+        return False
+
     def save_session(self, user_id: str, session_id: str = None, force: bool = False):
         state = self._get_user_state(user_id)
         sid = session_id or state["active_session"]
@@ -259,20 +376,47 @@ class LocalDoremonMaster:
             return
         session_data = state["sessions"][sid]
         memory = session_data["messages"]
-        if not memory and not force: return
+        summary = session_data.get("summary", "")
+        if not memory and not summary and not force:
+            return
 
         title = next((msg["content"][:30] + "..." for msg in memory if msg["role"] == "user"), "New Chat")
+        store = getattr(self, "store", None)
+        if store:
+            store.save_session(
+                user_id=user_id,
+                session_id=sid,
+                title=title,
+                messages=memory,
+                attachments=session_data["attachments"],
+                summary=summary,
+                timestamp=time.time(),
+            )
+            return
+
         user_dir = os.path.join(SESSIONS_DIR, user_id)
         os.makedirs(user_dir, exist_ok=True)
         filepath = resolve_within(user_dir, os.path.join(user_dir, f"{sid}.json"))
 
         with open(filepath, "w", encoding="utf-8") as f:
-            json.dump({"id": sid, "title": title, "messages": memory, "attachments": session_data["attachments"], "timestamp": time.time()}, f)
+            json.dump({"id": sid, "title": title, "summary": summary, "messages": memory, "attachments": session_data["attachments"], "timestamp": time.time()}, f)
 
     def load_session(self, user_id: str, session_id: str):
         if not is_valid_session_id(session_id):
             return False
         state = self._get_user_state(user_id)
+        store = getattr(self, "store", None)
+        if store:
+            data = store.load_session(user_id, session_id)
+            if data:
+                state["active_session"] = data["id"]
+                state["sessions"][data["id"]] = {
+                    "messages": data.get("messages", []),
+                    "attachments": data.get("attachments", []),
+                    "summary": data.get("summary", ""),
+                }
+                return True
+            return False
         user_dir = os.path.join(SESSIONS_DIR, user_id)
         filepath = resolve_within(user_dir, os.path.join(user_dir, f"{session_id}.json"))
         if os.path.exists(filepath):
@@ -281,7 +425,8 @@ class LocalDoremonMaster:
                 state["active_session"] = data["id"]
                 state["sessions"][data["id"]] = {
                     "messages": data.get("messages", []),
-                    "attachments": data.get("attachments", [])
+                    "attachments": data.get("attachments", []),
+                    "summary": data.get("summary", ""),
                 }
                 return True
         return False
@@ -479,15 +624,21 @@ class LocalDoremonMaster:
         if tool_name == "git_status":
             return self.git_status(user_id), None
         if tool_name == "web_search":
+            if not is_module_enabled("web"):
+                return "[ERROR] Module 'web' is disabled in this package.", None
             query = str(tool_args.get("query", "")).strip()
             if not query:
                 return "[ERROR] Search query is required.", None
             res = get_web_context(query)
             return res or "No web search results found.", None
         if tool_name == "fetch_url":
+            if not is_module_enabled("web"):
+                return "[ERROR] Module 'web' is disabled in this package.", None
             url = str(tool_args.get("url", "")).strip()
             return fetch_page_text(url), None
         if tool_name == "generate_image":
+            if not is_module_enabled("images"):
+                return "[ERROR] Module 'images' is disabled in this package.", None
             prompt = str(tool_args.get("prompt", "")).strip()
             if not prompt:
                 return "[ERROR] Image prompt is required.", None
@@ -495,6 +646,8 @@ class LocalDoremonMaster:
             extra = {"type": "image", "filename": filename, "prompt": prompt} if filename else None
             return msg, extra
         if tool_name == "generate_pdf":
+            if not is_module_enabled("pdf_gen"):
+                return "[ERROR] Module 'pdf_gen' is disabled in this package.", None
             title = str(tool_args.get("title", "")).strip()
             content = str(tool_args.get("content", "")).strip()
             filename_arg = tool_args.get("filename")
@@ -694,6 +847,13 @@ class LocalDoremonMaster:
                 continue
 
             if ext == ".pdf" or att.get("type") == "pdf":
+                from app.services.pdf_service import (
+                    cache_extracted_text,
+                    extract_pdf_text,
+                    load_cached_text,
+                    render_pdf_pages,
+                    select_relevant_chunks,
+                )
                 cached = load_cached_text(file_path)
                 if cached and cached.strip():
                     snippet = select_relevant_chunks(cached, user_msg, max_chars=per_doc_budget)
@@ -745,6 +905,7 @@ class LocalDoremonMaster:
 
             elif ext in text_exts or att.get("type") == "text":
                 try:
+                    from app.services.pdf_service import select_relevant_chunks
                     with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
                         content = fh.read()
                     if content.strip():
@@ -786,7 +947,7 @@ class LocalDoremonMaster:
         model = state["model"]
         stm = self._get_stm(user_id, sid)
 
-        if not attachments:
+        if not attachments and is_module_enabled("images"):
             img_prompt = extract_image_prompt(user_msg)
             if img_prompt:
                 try:
@@ -847,8 +1008,18 @@ class LocalDoremonMaster:
             return
 
         # Build context using TurnPlan budgets (never pollutes ChromaDB when embeddings are offline)
-        user_vec = embed_or_none(user_msg)
+        user_vec = embed_or_none(user_msg) if is_module_enabled("rag") else None
         context_parts: list[str] = []
+
+        # Pinned user facts + rolling session summary
+        facts = self.get_facts(user_id)
+        if facts:
+            facts_block = "\n".join(f"- {f['content']}" for f in facts[:20])
+            context_parts.append(f"[Pinned User Facts]\n{facts_block}")
+
+        session_summary = state.get("sessions", {}).get(sid, {}).get("summary", "")
+        if session_summary:
+            context_parts.append(f"[Earlier Conversation Summary]\n{session_summary}")
 
         if getattr(personality, "id", "") == "coding_agent" and work_dir and os.path.isdir(work_dir):
             proj_map = build_project_map(work_dir)
@@ -863,20 +1034,19 @@ class LocalDoremonMaster:
             )
 
         recall_limit = 20 if turn_plan.is_summary else 3
-        past_recall = self.db.recall(user_id=user_id, query_vector=user_vec, limit=recall_limit) if user_vec else ""
+        past_recall = self.db.recall(user_id=user_id, query_vector=user_vec, limit=recall_limit) if (user_vec and is_module_enabled("rag")) else ""
         if past_recall and past_recall != "No past memory available yet.":
             mem_budget = turn_plan.budgets.get("memory", MAX_DOC_CONTEXT_CHARS)
             context_parts.append(past_recall[:mem_budget])
 
-        if not doc_context and not media_items and turn_plan.refers_to_files:
+        if not doc_context and not media_items and turn_plan.refers_to_files and is_module_enabled("rag"):
             session_docs = self.db.recall_by_session(user_id, sid, limit=15, role="system_document")
             if session_docs:
                 context_parts.append(f"[Most Recent Documents]:\n{session_docs}")
 
-        should_search = turn_plan.explicit_web_search or (
-            not doc_context
-            and not media_items
-            and turn_plan.needs_web_search
+        should_search = is_module_enabled("web") and (
+            turn_plan.explicit_web_search
+            or (not doc_context and not media_items and turn_plan.needs_web_search)
         )
         if should_search:
             web_data = get_web_context(raw_user_msg or user_msg)
@@ -985,15 +1155,24 @@ class LocalDoremonMaster:
                 })
                 # Loop continues for follow-up
 
-            # Save session (skip if cancelled) — strip raw tool_call blocks from persisted reply
+            # Save session (skip if cancelled) — strip raw tool_call blocks & maintain rolling summary
             if not was_cancelled:
                 clean_reply = strip_tool_call_blocks(full_response) or full_response
+                explicit_fact = extract_explicit_fact(raw_user_msg)
+                if explicit_fact:
+                    self.add_fact(user_id, explicit_fact)
+
                 stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": clean_reply}])
                 if len(stm) > STM_WINDOW:
+                    dropped = stm[:-STM_WINDOW]
                     del stm[:-STM_WINDOW]
+                    sess_entry = state["sessions"].setdefault(sid, {"messages": stm, "attachments": [], "summary": ""})
+                    sess_entry["summary"] = compress_session_summary(sess_entry.get("summary", ""), dropped)
                 self.save_session(user_id, sid)
-                self.db.remember("user", user_msg, user_id=user_id, session_id=sid, precomputed_vector=user_vec)
-                self.db.remember("assistant", clean_reply, user_id=user_id, session_id=sid)
+                if should_embed_chat_turn(raw_user_msg):
+                    self.db.remember("user", user_msg, user_id=user_id, session_id=sid, precomputed_vector=user_vec)
+                if should_embed_chat_turn(clean_reply):
+                    self.db.remember("assistant", clean_reply, user_id=user_id, session_id=sid)
 
         except ProviderError as e:
             if e.code == CONTEXT_LENGTH_EXCEEDED and len(stm) > 2:
@@ -1010,16 +1189,23 @@ class LocalDoremonMaster:
                 self._cancel_events.pop(sid, None)
 
     def read_legal_pdf(self, path: str, user_id: str, session_id: str):
+        from app.services.pdf_service import ingest_pdf
         return ingest_pdf(path, self.db, user_id, session_id)
 
     def read_legal_pdf_detailed(self, path: str, user_id: str, session_id: str) -> dict:
+        from app.services.pdf_service import ingest_pdf_detailed
         return ingest_pdf_detailed(path, self.db, user_id, session_id)
 
     def draw(self, prompt: str, seed=None):
         return self.img_service.draw(prompt, seed)
 
     def create_pdf(self, title: str, content: str, filename: str | None = None):
+        from app.services.pdf_gen_service import generate_pdf
         return generate_pdf(title, content, filename=filename)
 
     def _shutdown(self):
-        self.img_service.unload()
+        if self._img_service is not None:
+            self._img_service.unload()
+        store = getattr(self, "store", None)
+        if store is not None:
+            store.close()
