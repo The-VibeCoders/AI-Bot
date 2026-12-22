@@ -1,0 +1,12 @@
+# Replace bot.yourdomain.com with your real domain before reloading Caddy.
+# Requires a DNS A record pointing to this server and ports 80/443 open.
+bot.yourdomain.com {
+    encode gzip
+    reverse_proxy 127.0.0.1:8000 {
+        flush_interval -1
+    }
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+    }
+}

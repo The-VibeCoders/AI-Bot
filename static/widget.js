@@ -61,6 +61,13 @@
         border: none; border-radius: 999px; background: ${color};
         color: #fff; padding: 0 14px; font-weight: 600; cursor: pointer;
       }
+      .dw-sources { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+      .dw-source-chip {
+        font-size: 10.5px; color: #d4d4d8; background: #14141d; border: 1px solid #303046;
+        border-radius: 999px; padding: 2px 8px; text-decoration: none; max-width: 100%;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .dw-source-chip:hover { border-color: ${color}; color: #fff; }
     `;
     container.innerHTML = `
       <div class="dw-panel" id="dw-panel">
@@ -94,6 +101,24 @@
 
     addBubble("bot", config.greeting);
 
+    function appendSources(bubbleEl, sources) {
+      if (!Array.isArray(sources) || !sources.length) return;
+      const safe = sources.filter((s) => s && typeof s.url === "string" && /^https?:\/\//i.test(s.url));
+      if (!safe.length) return;
+      const wrap = document.createElement("div");
+      wrap.className = "dw-sources";
+      safe.slice(0, 3).forEach((s) => {
+        const a = document.createElement("a");
+        a.className = "dw-source-chip";
+        a.href = s.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = s.title || s.url;
+        wrap.appendChild(a);
+      });
+      bubbleEl.appendChild(wrap);
+    }
+
     shadow.getElementById("dw-bubble").onclick = () => panel.classList.toggle("open");
     shadow.getElementById("dw-close").onclick = () => panel.classList.remove("open");
     shadow.getElementById("dw-form").onsubmit = async (e) => {
@@ -105,18 +130,63 @@
       addBubble("user", text);
       const botEl = addBubble("bot", "...");
       try {
-        const resp = await fetch(`${baseUrl}/v1/widget/chat`, {
+        const resp = await fetch(`${baseUrl}/v1/widget/chat/stream`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-API-Key": widgetKey },
-          body: JSON.stringify({ message: text, session_id: sessionId }),
+          body: JSON.stringify({
+            message: text,
+            session_id: sessionId,
+            page_url: window.location.href,
+            page_title: document.title || "",
+          }),
         });
-        const data = await resp.json();
         if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
           botEl.textContent = data.detail || "Unable to respond right now.";
           return;
         }
-        sessionId = data.session_id || sessionId;
-        botEl.textContent = data.reply || "";
+        const reader = resp.body && resp.body.getReader ? resp.body.getReader() : null;
+        if (!reader) {
+          const data = await resp.json();
+          sessionId = data.session_id || sessionId;
+          botEl.textContent = data.reply || "";
+          appendSources(botEl, data.sources);
+          return;
+        }
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let assembled = "";
+        let lastSources = null;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+          for (const frame of frames) {
+            const line = frame.split("\n").find((l) => l.startsWith("data: "));
+            if (!line) continue;
+            const payload = line.slice(6).trim();
+            if (!payload || payload === "[DONE]") continue;
+            try {
+              const ev = JSON.parse(payload);
+              if (ev.token) {
+                assembled += ev.token;
+                botEl.textContent = assembled;
+                msgs.scrollTop = msgs.scrollHeight;
+              } else if (ev.type === "done") {
+                if (ev.session_id) sessionId = ev.session_id;
+                if (ev.sources) lastSources = ev.sources;
+              } else if (ev.error) {
+                botEl.textContent = ev.error;
+              }
+            } catch (_) {}
+          }
+        }
+        if (lastSources) appendSources(botEl, lastSources);
+        if (!assembled && botEl.textContent === "...") {
+          botEl.textContent = "No response.";
+        }
       } catch (_) {
         botEl.textContent = "Connection error.";
       }

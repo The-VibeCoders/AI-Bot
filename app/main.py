@@ -72,6 +72,20 @@ def index():
     )
 
 
+@app.get("/portal")
+def portal():
+    return FileResponse(
+        os.path.join(BASE_DIR, "static", "portal.html"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/ready")
+def ready():
+    """Fast container readiness probe (skips external Ollama/network checks)."""
+    return {"status": "ready", "enabled_modules": sorted(get_enabled_modules())}
+
+
 @app.get("/health")
 def health():
     enabled = sorted(get_enabled_modules())
@@ -813,11 +827,39 @@ class BotCreateRequest(BaseModel):
     greeting: str = "Hi! How can I help you today?"
     primary_color: str = "#6b5bff"
     strict_rag: bool = False
+    fallback_message: str = ""
+    blocked_topics: str = ""
+    max_reply_sentences: int = 0
+
+
+class BotUpdateRequest(BaseModel):
+    tenant_id: str | None = None
+    name: str | None = None
+    system_prompt: str | None = None
+    model: str | None = None
+    greeting: str | None = None
+    primary_color: str | None = None
+    strict_rag: bool | None = None
+    fallback_message: str | None = None
+    blocked_topics: str | None = None
+    max_reply_sentences: int | None = None
+
+
+class CrawlRequest(BaseModel):
+    tenant_id: str | None = None
+    start_url: str
+    max_pages: int = 25
+    include_paths: list[str] = []
+    exclude_paths: list[str] = []
+    respect_robots: bool = True
+    sync: bool = False
 
 
 class WidgetChatRequest(BaseModel):
     message: str
     session_id: str | None = None
+    page_url: str | None = None
+    page_title: str | None = None
 
 
 @app.post("/v1/tenants")
@@ -870,6 +912,16 @@ def create_tenant_key(tenant_id: str, req: ApiKeyCreateRequest, request: Request
     return {"key": key}
 
 
+@app.get("/v1/tenants/{tenant_id}/keys")
+def list_tenant_keys(tenant_id: str, request: Request):
+    ctx = _resolve_admin_context(request)
+    if ctx and ctx["tenant_id"] != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    if not tenancy.get_tenant(tenant_id):
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return {"keys": tenancy.list_api_keys(tenant_id)}
+
+
 @app.delete("/v1/keys/{key_id}")
 def revoke_key(key_id: str, request: Request):
     ctx = _resolve_admin_context(request)
@@ -877,6 +929,362 @@ def revoke_key(key_id: str, request: Request):
     if not ok:
         raise HTTPException(status_code=404, detail="API key not found")
     return {"message": "API key revoked"}
+
+
+class TenantProviderKeyRequest(BaseModel):
+    provider_name: str
+    provider_type: str = "openai_compatible"
+    api_key: str
+    base_url: str | None = None
+
+
+@app.post("/v1/tenants/{tenant_id}/providers")
+def save_tenant_provider(tenant_id: str, req: TenantProviderKeyRequest, request: Request):
+    ctx = _resolve_admin_context(request)
+    if ctx and ctx["tenant_id"] != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    if not tenancy.get_tenant(tenant_id):
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    supported = ("openai", "anthropic", "openai_compatible", "gemini", "mistral", "cohere")
+    if req.provider_type.strip().lower() not in supported:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider_type. Use one of: {', '.join(supported)}")
+    if req.provider_type.strip().lower() == "openai_compatible" and not (req.base_url and req.base_url.strip()):
+        raise HTTPException(status_code=400, detail="base_url is required for openai_compatible providers")
+    try:
+        saved = tenancy.save_tenant_provider_key(
+            tenant_id=tenant_id,
+            provider_name=req.provider_name,
+            provider_type=req.provider_type,
+            api_key=req.api_key,
+            base_url=req.base_url,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"provider": saved}
+
+
+@app.get("/v1/tenants/{tenant_id}/providers")
+def list_tenant_providers(tenant_id: str, request: Request):
+    ctx = _resolve_admin_context(request)
+    if ctx and ctx["tenant_id"] != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    if not tenancy.get_tenant(tenant_id):
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return {"providers": tenancy.list_tenant_provider_keys(tenant_id)}
+
+
+@app.delete("/v1/tenants/{tenant_id}/providers/{provider_name}")
+def delete_tenant_provider(tenant_id: str, provider_name: str, request: Request):
+    ctx = _resolve_admin_context(request)
+    if ctx and ctx["tenant_id"] != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    if not tenancy.delete_tenant_provider_key(tenant_id, provider_name):
+        raise HTTPException(status_code=404, detail="Tenant provider key not found")
+    return {"message": f"Removed BYOK key for '{provider_name}'"}
+
+
+_BOT_DOC_EXTS = {".pdf", ".txt", ".md", ".csv", ".json"}
+
+
+def _bot_docs_dir(tenant_id: str, bot_id: str) -> str:
+    safe_t = re.sub(r"[^a-zA-Z0-9_-]", "", tenant_id)
+    safe_b = re.sub(r"[^a-zA-Z0-9_-]", "", bot_id)
+    return resolve_within(UPLOADS_DIR, os.path.join(UPLOADS_DIR, "bots", safe_t, safe_b))
+
+
+@app.post("/v1/bots/{bot_id}/documents")
+async def upload_bot_document(
+    bot_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    tenant_id: str | None = Query(None),
+):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if not tenancy.get_bot(target, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
+    try:
+        orig_name = safe_filename(file.filename)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    ext = os.path.splitext(orig_name)[1].lower()
+    if ext not in _BOT_DOC_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported document type '{ext}'. Allowed: {', '.join(sorted(_BOT_DOC_EXTS))}")
+
+    docs_dir = _bot_docs_dir(target, bot_id)
+    os.makedirs(docs_dir, exist_ok=True)
+    stored_name = f"{uuid.uuid4().hex[:8]}_{orig_name}"
+    dest = resolve_within(docs_dir, os.path.join(docs_dir, stored_name))
+    raw = await file.read()
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Document exceeds 10 MB limit")
+    with open(dest, "wb") as f:
+        f.write(raw)
+
+    extracted = ""
+    if ext == ".pdf":
+        try:
+            import fitz
+            with fitz.open(dest) as pdf:
+                extracted = "\n\n".join(page.get_text("text") or "" for page in pdf).strip()
+        except Exception:
+            extracted = ""
+    else:
+        extracted = raw.decode("utf-8", errors="ignore").strip()
+
+    if not extracted:
+        raise HTTPException(status_code=400, detail="No readable text extracted from document")
+
+    # Save sidecar .txt so BM25 fallback works even when vector embeddings are offline
+    with open(dest + ".txt", "w", encoding="utf-8") as sf:
+        sf.write(extracted)
+
+    scoped_user = f"{target}__{bot_id}"
+    indexed_vectors = False
+    if is_module_enabled("rag"):
+        try:
+            from app.utils.compat import embed_or_none
+            chunks = [extracted[i:i + 1000] for i in range(0, min(len(extracted), 40000), 900)]
+            for idx, chunk in enumerate(chunks):
+                vec = embed_or_none(chunk)
+                if vec:
+                    bot.db.remember(
+                        role="system_document",
+                        content=f"[{orig_name} #{idx + 1}]\n{chunk}",
+                        user_id=scoped_user,
+                        session_id=f"doc_{bot_id}",
+                        precomputed_vector=vec,
+                    )
+                    indexed_vectors = True
+        except Exception as e:
+            logger.warning("Bot document vector indexing skipped for %s: %s", scoped_user, e)
+
+    return {
+        "document": {
+            "filename": stored_name,
+            "original_name": orig_name,
+            "chars": len(extracted),
+            "indexed_vectors": indexed_vectors,
+        }
+    }
+
+
+@app.get("/v1/bots/{bot_id}/documents")
+def list_bot_documents(bot_id: str, request: Request, tenant_id: str | None = Query(None)):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if not tenancy.get_bot(target, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
+    docs_dir = _bot_docs_dir(target, bot_id)
+    docs = []
+    if os.path.isdir(docs_dir):
+        for fname in sorted(os.listdir(docs_dir)):
+            if fname.endswith(".txt") and os.path.isfile(os.path.join(docs_dir, fname[:-4])):
+                continue
+            fp = os.path.join(docs_dir, fname)
+            if os.path.isfile(fp):
+                st = os.stat(fp)
+                docs.append({"filename": fname, "size_bytes": st.st_size, "timestamp": st.st_mtime})
+    return {"documents": docs}
+
+
+@app.delete("/v1/bots/{bot_id}/documents/{filename}")
+def delete_bot_document(
+    bot_id: str,
+    filename: str,
+    request: Request,
+    tenant_id: str | None = Query(None),
+):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if not tenancy.get_bot(target, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
+    try:
+        clean = safe_filename(filename)
+        if clean != filename:
+            raise ValueError("Invalid filename")
+        docs_dir = _bot_docs_dir(target, bot_id)
+        fp = resolve_within(docs_dir, os.path.join(docs_dir, clean))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid document filename")
+    if not os.path.isfile(fp):
+        raise HTTPException(status_code=404, detail="Document not found")
+    os.remove(fp)
+    sidecar = fp + ".txt"
+    if os.path.isfile(sidecar):
+        os.remove(sidecar)
+    return {"message": "Document deleted"}
+
+
+def _bot_pages_dir(tenant_id: str, bot_id: str) -> str:
+    return resolve_within(UPLOADS_DIR, os.path.join(_bot_docs_dir(tenant_id, bot_id), "pages"))
+
+
+def _execute_crawl_job(job_id: str, tenant_id: str, bot_id: str, req: CrawlRequest):
+    from app.services.crawler_service import crawl_website
+    tenancy.update_crawl_job(job_id, status="running")
+    pages_dir = _bot_pages_dir(tenant_id, bot_id)
+    existing_hashes = tenancy.get_bot_page_hashes(tenant_id, bot_id)
+    scoped_user = f"{tenant_id}__{bot_id}"
+
+    try:
+        def _progress(found: int, indexed: int, skipped: int):
+            tenancy.update_crawl_job(
+                job_id,
+                pages_found=found,
+                pages_indexed=indexed,
+                pages_skipped=skipped,
+            )
+
+        res = crawl_website(
+            start_url=req.start_url,
+            pages_dir=pages_dir,
+            max_pages=req.max_pages,
+            include_paths=req.include_paths,
+            exclude_paths=req.exclude_paths,
+            existing_hashes=existing_hashes,
+            respect_robots=req.respect_robots,
+            on_progress=_progress,
+        )
+        for pg in res["pages"]:
+            tenancy.upsert_bot_page(
+                tenant_id=tenant_id,
+                bot_id=bot_id,
+                url=pg["url"],
+                title=pg["title"],
+                filename=pg["filename"],
+                content_hash=pg["content_hash"],
+                chars=pg["chars"],
+            )
+            if is_module_enabled("rag"):
+                try:
+                    from app.utils.compat import embed_or_none
+                    text = pg["text"]
+                    for idx in range(0, min(len(text), 20000), 900):
+                        chunk = text[idx:idx + 1000]
+                        vec = embed_or_none(chunk)
+                        if vec:
+                            bot.db.remember(
+                                role="system_document",
+                                content=f"[{pg['title']} | {pg['url']}]\n{chunk}",
+                                user_id=scoped_user,
+                                session_id=f"crawl_{bot_id}",
+                                precomputed_vector=vec,
+                            )
+                except Exception as e:
+                    logger.warning("Crawl vector indexing skipped for %s: %s", pg["url"], e)
+
+        tenancy.update_crawl_job(
+            job_id,
+            status="completed",
+            pages_found=res["pages_found"],
+            pages_indexed=res["pages_indexed"],
+            pages_skipped=res["pages_skipped"],
+        )
+    except Exception as e:
+        tenancy.update_crawl_job(job_id, status="failed", error=sanitize_error(str(e)))
+
+
+@app.post("/v1/bots/{bot_id}/crawl")
+def start_bot_crawl(bot_id: str, req: CrawlRequest, request: Request):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else req.tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if ctx and req.tenant_id and req.tenant_id != ctx["tenant_id"]:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    if not tenancy.get_bot(target, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
+    from app.services.crawler_service import normalize_crawl_url
+    from app.services.scraper_service import _is_safe_url
+    start_norm = normalize_crawl_url(req.start_url)
+    if not start_norm:
+        raise HTTPException(status_code=400, detail="Invalid start_url (must be http:// or https://)")
+    if not _is_safe_url(start_norm):
+        raise HTTPException(status_code=400, detail="URL blocked by safety policy (public http/https URLs only)")
+
+    job = tenancy.create_crawl_job(target, bot_id, start_norm)
+    if req.sync:
+        _execute_crawl_job(job["id"], target, bot_id, req)
+        return {"job": tenancy.get_crawl_job(target, bot_id, job["id"])}
+    t = threading.Thread(target=_execute_crawl_job, args=(job["id"], target, bot_id, req), daemon=True)
+    t.start()
+    return {"job": job}
+
+
+@app.get("/v1/bots/{bot_id}/crawl/{job_id}")
+def get_bot_crawl_status(bot_id: str, job_id: str, request: Request, tenant_id: str | None = Query(None)):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    job = tenancy.get_crawl_job(target, bot_id, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Crawl job not found")
+    return {"job": job}
+
+
+@app.get("/v1/bots/{bot_id}/pages")
+def list_bot_pages_route(bot_id: str, request: Request, tenant_id: str | None = Query(None)):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if not tenancy.get_bot(target, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
+    return {"pages": tenancy.list_bot_pages(target, bot_id)}
+
+
+@app.delete("/v1/bots/{bot_id}/pages/{page_id}")
+def delete_bot_page_route(bot_id: str, page_id: str, request: Request, tenant_id: str | None = Query(None)):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    pg = tenancy.get_bot_page(target, bot_id, page_id)
+    if not pg:
+        raise HTTPException(status_code=404, detail="Crawled page not found")
+    pages_dir = _bot_pages_dir(target, bot_id)
+    try:
+        fp = resolve_within(pages_dir, os.path.join(pages_dir, pg["filename"]))
+        if os.path.isfile(fp):
+            os.remove(fp)
+    except ValueError:
+        pass
+    tenancy.delete_bot_page(target, bot_id, page_id)
+    return {"message": "Page deleted"}
+
+
+@app.patch("/v1/bots/{bot_id}")
+def update_bot_route(bot_id: str, req: BotUpdateRequest, request: Request):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else req.tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if ctx and req.tenant_id and req.tenant_id != ctx["tenant_id"]:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    updated = tenancy.update_bot(
+        target,
+        bot_id,
+        name=req.name,
+        system_prompt=req.system_prompt,
+        model=req.model,
+        greeting=req.greeting,
+        primary_color=req.primary_color,
+        strict_rag=req.strict_rag,
+        fallback_message=req.fallback_message,
+        blocked_topics=req.blocked_topics,
+        max_reply_sentences=req.max_reply_sentences,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
+    return {"bot": updated}
 
 
 @app.post("/v1/bots")
@@ -897,6 +1305,9 @@ def create_bot(req: BotCreateRequest, request: Request):
         greeting=req.greeting,
         primary_color=req.primary_color,
         strict_rag=req.strict_rag,
+        fallback_message=req.fallback_message,
+        blocked_topics=req.blocked_topics,
+        max_reply_sentences=req.max_reply_sentences,
     )
     return {"bot": created}
 
@@ -940,8 +1351,102 @@ def widget_config(request: Request):
     }
 
 
-@app.post("/v1/widget/chat")
-def widget_chat(req: WidgetChatRequest, request: Request):
+def _recall_bot_docs_bm25(tenant_id: str, bot_id: str, query: str, limit: int = 4) -> tuple[str, list[dict]]:
+    """Offline BM25 fallback over a bot's uploaded docs and crawled pages."""
+    docs_dir = _bot_docs_dir(tenant_id, bot_id)
+    pages_dir = _bot_pages_dir(tenant_id, bot_id)
+    page_by_file = {p["filename"]: p for p in tenancy.list_bot_pages(tenant_id, bot_id)}
+
+    passages: list[str] = []
+    meta_list: list[dict] = []
+
+    def _collect(folder: str, is_pages: bool):
+        if not os.path.isdir(folder):
+            return
+        for fname in os.listdir(folder):
+            if not fname.endswith(".txt"):
+                continue
+            fp = os.path.join(folder, fname)
+            if not os.path.isfile(fp):
+                continue
+            try:
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            if is_pages and fname in page_by_file:
+                pg = page_by_file[fname]
+                label = f"{pg['title']} ({pg['url']})"
+                src = {"title": pg["title"], "url": pg["url"]}
+            else:
+                base_name = fname[:-4]
+                label = base_name
+                src = {"title": base_name, "url": None}
+            for i in range(0, min(len(text), 40000), 900):
+                chunk = text[i:i + 1000].strip()
+                if chunk:
+                    passages.append(f"[{label}]\n{chunk}")
+                    meta_list.append(src)
+
+    _collect(docs_dir, is_pages=False)
+    _collect(pages_dir, is_pages=True)
+    if not passages:
+        return "", []
+    from app.services.hybrid_search import bm25_scores
+    scores = bm25_scores(passages, query)
+    ranked = sorted(zip(scores, passages, meta_list), key=lambda x: x[0], reverse=True)
+    top = [(p, m) for sc, p, m in ranked[:limit] if sc > 0]
+    if not top:
+        return "", []
+    seen_urls: set[str] = set()
+    sources: list[dict] = []
+    for _, m in top:
+        key = m.get("url") or m.get("title")
+        if key and key not in seen_urls:
+            seen_urls.add(key)
+            sources.append(m)
+    return "\n\n---\n\n".join(p for p, _ in top), sources
+
+
+def _build_guardrails_block(bot_info: dict, page_url: str | None = None, page_title: str | None = None) -> str:
+    rules = []
+    if page_url:
+        rules.append(f"The visitor is currently viewing: {page_title or page_url} ({page_url}).")
+    if bot_info.get("fallback_message"):
+        rules.append(
+            f"If the answer is not supported by the site knowledge base, respond with: "
+            f"\"{bot_info['fallback_message']}\""
+        )
+    if bot_info.get("blocked_topics"):
+        rules.append(f"Do NOT discuss or give advice about these blocked topics: {bot_info['blocked_topics']}.")
+    max_s = int(bot_info.get("max_reply_sentences") or 0)
+    if max_s > 0:
+        rules.append(f"Keep your reply concise: at most {max_s} sentences.")
+    return ("\n\n[Control Rules]\n" + "\n".join(f"- {r}" for r in rules)) if rules else ""
+
+
+def _resolve_widget_provider(tenant_id: str, model_id: str, message: str):
+    """Resolve provider using tenant BYOK key if configured, else global provider/ModelRouter."""
+    if model_id != "auto" and ":" in model_id:
+        prefix, raw_id = model_id.split(":", 1)
+        byok = tenancy.get_tenant_provider_key(tenant_id, prefix)
+        if byok:
+            from app.core.providers.manager import PROVIDER_CLASSES
+            cls = PROVIDER_CLASSES.get(byok["provider_type"])
+            if not cls:
+                raise HTTPException(status_code=500, detail=f"Unsupported BYOK provider type '{byok['provider_type']}'")
+            return model_id, cls(raw_id, api_key=byok["api_key"], base_url=byok["base_url"]), True
+
+    chosen = model_id
+    if chosen == "auto":
+        picked_id, _ = bot._select_model_for_turn("auto", needed_tokens=max(256, len(message) // 4 + 256))
+        if not picked_id:
+            raise HTTPException(status_code=503, detail="No available models configured")
+        chosen = picked_id
+    return chosen, bot.provider_manager.get_provider(chosen), False
+
+
+def _prepare_widget_turn(req: WidgetChatRequest, request: Request):
     ctx = _resolve_widget_context(request)
     tenant = ctx["tenant"]
     bot_info = tenancy.get_bot(tenant["id"], ctx["bot_id"])
@@ -968,45 +1473,142 @@ def widget_chat(req: WidgetChatRequest, request: Request):
     sid = req.session_id if is_valid_session_id(req.session_id) else f"w_{uuid.uuid4().hex[:16]}"
     scoped_user = f"{tenant['id']}__{bot_info['id']}"
 
-    # Replay recent multi-turn history scoped strictly to this tenant + bot
     existing = bot.store.load_session(scoped_user, sid)
     history = list(existing.get("messages", [])) if existing else []
 
     rag_block = ""
+    sources: list[dict] = []
     if bot_info.get("strict_rag") and "rag" in tenant["allowed_modules"] and is_module_enabled("rag"):
+        recalled = ""
         try:
             from app.utils.compat import embed_or_none
             qvec = embed_or_none(message)
             if qvec:
                 recalled = bot.db.recall(user_id=scoped_user, query_vector=qvec, limit=4)
-                if recalled and recalled != "No past memory available yet.":
-                    rag_block = (
-                        "\n\n[Tenant Knowledge Base]\n"
-                        "Answer ONLY using the context below when possible. "
-                        "If the answer is not present, state clearly that you do not have that information.\n\n"
-                        f"{recalled}"
-                    )
+                if recalled == "No past memory available yet.":
+                    recalled = ""
         except Exception as e:
-            logger.warning("Widget scoped RAG failed for %s: %s", scoped_user, e)
+            logger.warning("Widget scoped RAG vector recall failed for %s: %s", scoped_user, e)
+        bm25_text, bm25_sources = _recall_bot_docs_bm25(tenant["id"], bot_info["id"], message, limit=4)
+        if not recalled:
+            recalled = bm25_text
+        sources = bm25_sources
 
-    try:
-        from app.core.config import STM_WINDOW
-        provider = bot.provider_manager.get_provider(bot_info["model"])
-        sys_prompt = (bot_info["system_prompt"] or f"You are {bot_info['name']}, a helpful website assistant.") + rag_block
-        msgs = [{"role": "system", "content": sys_prompt}] + history[-STM_WINDOW:] + [{"role": "user", "content": message}]
-        chunks = list(provider.chat_stream(messages=msgs, stream=True))
-        reply = "".join(chunks).strip()
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=sanitize_error(str(e)))
+        # If visitor is viewing a crawled page, include a brief excerpt for page-aware answers
+        if req.page_url:
+            from app.services.crawler_service import normalize_crawl_url
+            norm_page = normalize_crawl_url(req.page_url)
+            if norm_page:
+                pg_row = tenancy.get_bot_page_by_url(tenant["id"], bot_info["id"], norm_page)
+                if pg_row:
+                    try:
+                        fp = resolve_within(_bot_pages_dir(tenant["id"], bot_info["id"]), os.path.join(_bot_pages_dir(tenant["id"], bot_info["id"]), pg_row["filename"]))
+                        if os.path.isfile(fp):
+                            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                                cur_excerpt = f.read()[:1500]
+                            recalled = f"[CURRENT PAGE THE VISITOR IS VIEWING]\n{cur_excerpt}\n\n---\n\n{recalled}".strip()
+                            if not any(s.get("url") == pg_row["url"] for s in sources):
+                                sources.insert(0, {"title": pg_row["title"], "url": pg_row["url"]})
+                    except Exception:
+                        pass
 
-    # Persist full widget transcript (never truncated)
+        if recalled:
+            rag_block = (
+                "\n\n[Tenant Knowledge Base]\n"
+                "Answer ONLY using the context below when possible. "
+                "If the answer is not present, state clearly that you do not have that information.\n\n"
+                f"{recalled}"
+            )
+
+    from app.core.config import STM_WINDOW
+    chosen_model, provider, is_byok = _resolve_widget_provider(tenant["id"], bot_info["model"], message)
+    guardrails = _build_guardrails_block(bot_info, page_url=req.page_url, page_title=req.page_title)
+    sys_prompt = (bot_info["system_prompt"] or f"You are {bot_info['name']}, a helpful website assistant.") + guardrails + rag_block
+    msgs = [{"role": "system", "content": sys_prompt}] + history[-STM_WINDOW:] + [{"role": "user", "content": message}]
+    return tenant, bot_info, sid, scoped_user, message, history, msgs, chosen_model, provider, is_byok, sources
+
+
+def _finish_widget_turn(tenant: dict, bot_info: dict, sid: str, scoped_user: str, message: str, history: list, reply: str) -> int:
     history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": reply}])
     title = next((m["content"][:30] + "..." for m in history if m["role"] == "user"), bot_info["name"])
     bot.store.save_session(user_id=scoped_user, session_id=sid, title=title, messages=history, attachments=[])
-
     est_tokens = max(1, (len(message) + len(reply)) // 4)
     tenancy.record_usage(tenant["id"], "chat_tokens", units=est_tokens, bot_id=bot_info["id"])
-    return {"session_id": sid, "reply": reply, "tokens_estimated": est_tokens}
+    return est_tokens
+
+
+@app.post("/v1/widget/chat")
+def widget_chat(req: WidgetChatRequest, request: Request):
+    from app.core.providers.base import ProviderError
+    tenant, bot_info, sid, scoped_user, message, history, msgs, chosen_model, provider, is_byok, sources = _prepare_widget_turn(req, request)
+    attempted = {chosen_model}
+    last_err = None
+    for attempt in range(3):
+        try:
+            chunks = list(provider.chat_stream(messages=msgs, stream=True))
+            reply = "".join(chunks).strip()
+            est_tokens = _finish_widget_turn(tenant, bot_info, sid, scoped_user, message, history, reply)
+            return {"session_id": sid, "reply": reply, "tokens_estimated": est_tokens, "sources": sources}
+        except ProviderError as e:
+            last_err = e
+            if is_byok:
+                break
+            bot.model_router.record_failure(chosen_model, e.code, str(e))
+            fallback_id, _ = bot._select_model_for_turn("auto", exclude=attempted)
+            if not fallback_id or attempt == 2:
+                break
+            attempted.add(fallback_id)
+            chosen_model = fallback_id
+            provider = bot.provider_manager.get_provider(chosen_model)
+        except Exception as e:
+            last_err = e
+            break
+    raise HTTPException(status_code=502, detail=sanitize_error(str(last_err)))
+
+
+@app.post("/v1/widget/chat/stream")
+def widget_chat_stream(req: WidgetChatRequest, request: Request):
+    from app.core.providers.base import ProviderError
+    tenant, bot_info, sid, scoped_user, message, history, msgs, chosen_model, provider, is_byok, sources = _prepare_widget_turn(req, request)
+
+    def event_stream():
+        cur_model = chosen_model
+        cur_provider = provider
+        attempted = {cur_model}
+        parts: list[str] = []
+        emitted = False
+        for attempt in range(3):
+            try:
+                for chunk in cur_provider.chat_stream(messages=msgs, stream=True):
+                    if chunk:
+                        emitted = True
+                        parts.append(chunk)
+                        yield f"data: {json.dumps({'token': chunk})}\n\n"
+                reply = "".join(parts).strip()
+                est_tokens = _finish_widget_turn(tenant, bot_info, sid, scoped_user, message, history, reply)
+                yield f"data: {json.dumps({'type': 'done', 'session_id': sid, 'tokens_estimated': est_tokens, 'sources': sources})}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+            except ProviderError as e:
+                if emitted or is_byok:
+                    yield f"data: {json.dumps({'error': sanitize_error(str(e))})}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+                bot.model_router.record_failure(cur_model, e.code, str(e))
+                fallback_id, _ = bot._select_model_for_turn("auto", exclude=attempted)
+                if not fallback_id or attempt == 2:
+                    yield f"data: {json.dumps({'error': sanitize_error(str(e))})}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+                attempted.add(fallback_id)
+                cur_model = fallback_id
+                cur_provider = bot.provider_manager.get_provider(cur_model)
+            except Exception as e:
+                yield f"data: {json.dumps({'error': sanitize_error(str(e))})}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 if __name__ == "__main__":

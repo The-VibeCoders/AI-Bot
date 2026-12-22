@@ -1129,6 +1129,33 @@ a:hover { text-decoration: underline; }
 .token-badge.low { border-color: var(--accent-border); color: var(--accent); background: var(--accent-soft); }
 .token-badge.down { border-color: var(--danger-border); color: var(--danger); background: var(--danger-soft); }
 
+.budget-model-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.budget-model-btn:hover { border-color: var(--accent-border); color: var(--text); }
+
+.embed-box {
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  margin-bottom: 12px;
+}
+
+.compact-details {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
 .remove-provider-btn, .remove-model-btn {
   background: var(--danger-soft);
   border: 1px solid var(--danger-border);

@@ -1242,6 +1242,7 @@ const settingsModal = document.getElementById('settings-modal');
 const setTabs = {
   models: [document.getElementById('set-tab-models'), document.getElementById('set-panel-models')],
   providers: [document.getElementById('set-tab-providers'), document.getElementById('set-panel-providers')],
+  bots: [document.getElementById('set-tab-bots'), document.getElementById('set-panel-bots')],
   system: [document.getElementById('set-tab-system'), document.getElementById('set-panel-system')],
 };
 
@@ -1252,6 +1253,7 @@ function switchSettingsTab(tab) {
   });
   if (tab === 'models') loadAndShowModels();
   if (tab === 'providers') refreshProvidersList();
+  if (tab === 'bots') loadBotsTab();
   if (tab === 'system') loadSystemStatusPanel();
 }
 
@@ -1388,6 +1390,16 @@ function populateModelList(models, current, cloud = [], local = [], routerStatus
       item.appendChild(sizeSpan);
 
       if (isCloud) {
+        const bg = document.createElement('button');
+        bg.type = 'button';
+        bg.className = 'budget-model-btn';
+        bg.textContent = 'Budget';
+        bg.onclick = (e) => {
+          e.stopPropagation();
+          openBudgetModal(m, routerStatus[m]);
+        };
+        item.appendChild(bg);
+
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.className = 'remove-model-btn';
@@ -1591,6 +1603,364 @@ async function loadSystemStatusPanel() {
     panel.innerHTML = '<div class="empty-note">Unable to read /health.</div>';
   }
 }
+
+// ── Per-Model Token Budget Modal ─────────────────────────────────
+const budgetModal = document.getElementById('budget-modal');
+let editingBudgetModelId = null;
+
+function openBudgetModal(modelId, status) {
+  editingBudgetModelId = modelId;
+  document.getElementById('budget-model-label').textContent = modelId;
+  document.getElementById('budget-tpm-input').value = status?.tpm_limit && status.tpm_limit < 1000000 ? status.tpm_limit : '';
+  document.getElementById('budget-daily-input').value = status?.daily_limit && status.daily_limit < 1000000 ? status.daily_limit : '';
+  document.getElementById('budget-error').textContent = '';
+  budgetModal.style.display = 'flex';
+}
+function closeBudgetModal() {
+  budgetModal.style.display = 'none';
+  editingBudgetModelId = null;
+}
+document.getElementById('budget-modal-close')?.addEventListener('click', closeBudgetModal);
+budgetModal?.addEventListener('click', (e) => { if (e.target === budgetModal) closeBudgetModal(); });
+document.getElementById('budget-save-btn')?.addEventListener('click', async () => {
+  if (!editingBudgetModelId) return;
+  const errEl = document.getElementById('budget-error');
+  const tpmVal = document.getElementById('budget-tpm-input').value.trim();
+  const dailyVal = document.getElementById('budget-daily-input').value.trim();
+  const payload = { model_id: editingBudgetModelId };
+  if (tpmVal) payload.tpm_limit = parseInt(tpmVal, 10);
+  if (dailyVal) payload.daily_limit = parseInt(dailyVal, 10);
+  if (!payload.tpm_limit && !payload.daily_limit) {
+    errEl.textContent = 'Enter at least one limit (TPM or Daily).';
+    return;
+  }
+  errEl.textContent = '';
+  try {
+    await apiFetch('/models/budget', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    closeBudgetModal();
+    showToast('Token budget updated');
+    loadAndShowModels();
+  } catch (e) {
+    errEl.textContent = e.message;
+  }
+});
+
+// ── Bots & Widget Management Tab (Settings → Bots) ───────────────
+let activeBotsTenantId = null;
+
+async function loadBotsTab() {
+  const emptyEl = document.getElementById('bots-tenant-empty');
+  const wsEl = document.getElementById('bots-workspace');
+  const select = document.getElementById('bots-tenant-select');
+  const label = document.getElementById('bots-tenant-label');
+  const embedBox = document.getElementById('bot-embed-box');
+  if (embedBox) embedBox.style.display = 'none';
+  try {
+    const data = await apiFetch('/v1/tenants');
+    const tenants = data.tenants || [];
+    if (!tenants.length) {
+      emptyEl.style.display = 'block';
+      wsEl.style.display = 'none';
+      return;
+    }
+    emptyEl.style.display = 'none';
+    wsEl.style.display = 'block';
+    select.innerHTML = '';
+    tenants.forEach(t => {
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = t.name;
+      select.appendChild(opt);
+    });
+    if (!activeBotsTenantId || !tenants.some(t => t.id === activeBotsTenantId)) {
+      activeBotsTenantId = tenants[0].id;
+    }
+    select.value = activeBotsTenantId;
+    const currentTenant = tenants.find(t => t.id === activeBotsTenantId);
+    label.textContent = currentTenant ? `${currentTenant.name} (${currentTenant.plan})` : activeBotsTenantId;
+    await Promise.all([
+      loadBotsList(activeBotsTenantId),
+      loadTenantKeysList(activeBotsTenantId),
+      loadByokProvidersList(activeBotsTenantId),
+    ]);
+  } catch (e) {
+    emptyEl.style.display = 'block';
+    wsEl.style.display = 'none';
+    showToast('Bots API unavailable: ' + e.message);
+  }
+}
+
+document.getElementById('bots-tenant-select')?.addEventListener('change', (e) => {
+  activeBotsTenantId = e.target.value;
+  loadBotsTab();
+});
+
+document.getElementById('tenant-create-btn')?.addEventListener('click', async () => {
+  const name = document.getElementById('tenant-name-input').value.trim();
+  if (!name) { showToast('Tenant name required'); return; }
+  const originsRaw = document.getElementById('tenant-origins-input').value.trim();
+  const allowed_origins = originsRaw ? originsRaw.split(',').map(x => x.trim()).filter(Boolean) : [];
+  try {
+    const data = await apiFetch('/v1/tenants', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, allowed_origins, allowed_modules: ['chat', 'rag'] }),
+    });
+    activeBotsTenantId = data.tenant.id;
+    showToast(`Created tenant "${name}"`);
+    loadBotsTab();
+  } catch (e) {
+    showToast('Create tenant failed: ' + e.message);
+  }
+});
+
+async function loadBotsList(tenantId) {
+  const list = document.getElementById('bots-list');
+  if (!list) return;
+  list.innerHTML = '<div class="empty-note">Loading bots...</div>';
+  try {
+    const data = await apiFetch(`/v1/bots?tenant_id=${encodeURIComponent(tenantId)}`);
+    const bots = data.bots || [];
+    list.innerHTML = '';
+    if (!bots.length) {
+      list.innerHTML = '<div class="empty-note">No bots yet. Open "+ New Bot" below.</div>';
+      return;
+    }
+    for (const b of bots) {
+      let usedTokens = 0;
+      try {
+        const usage = await apiFetch(`/v1/bots/${encodeURIComponent(b.id)}/usage?tenant_id=${encodeURIComponent(tenantId)}`);
+        usedTokens = usage?.totals?.chat_tokens || 0;
+      } catch (_) {}
+
+      const card = document.createElement('div');
+      card.className = 'list-card';
+      card.style.cursor = 'default';
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      info.style.minWidth = '0';
+      const title = document.createElement('div');
+      title.style.fontWeight = '500';
+      title.textContent = b.name;
+      const meta = document.createElement('div');
+      meta.className = 'model-size';
+      meta.textContent = `${b.model} · ${formatTokenCount(usedTokens)} tokens${b.strict_rag ? ' · strict RAG' : ''}`;
+      info.appendChild(title);
+      info.appendChild(meta);
+      card.appendChild(info);
+
+      const docBtn = document.createElement('button');
+      docBtn.type = 'button';
+      docBtn.className = 'btn sm';
+      docBtn.textContent = 'Upload Doc';
+      docBtn.title = 'Upload PDF/TXT/MD for strict tenant RAG';
+      docBtn.onclick = () => {
+        const inp = document.getElementById('bot-doc-file-input');
+        inp.value = '';
+        inp.onchange = async () => {
+          const f = inp.files && inp.files[0];
+          if (!f) return;
+          const fd = new FormData();
+          fd.append('file', f);
+          try {
+            const resp = await fetch(`/v1/bots/${encodeURIComponent(b.id)}/documents?tenant_id=${encodeURIComponent(tenantId)}`, {
+              method: 'POST',
+              body: fd,
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || 'Upload failed');
+            showToast(`Indexed ${data.document.original_name} (${data.document.chars} chars)`);
+          } catch (err) {
+            showToast('Doc upload failed: ' + err.message);
+          }
+        };
+        inp.click();
+      };
+      card.appendChild(docBtn);
+
+      const genBtn = document.createElement('button');
+      genBtn.type = 'button';
+      genBtn.className = 'btn sm';
+      genBtn.textContent = 'New Widget Key';
+      genBtn.onclick = async () => {
+        try {
+          const res = await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/keys`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key_type: 'widget', name: `${b.name} widget`, bot_id: b.id }),
+          });
+          const key = res.key.api_key;
+          const snippet = `<script src="${window.location.origin}/static/widget.js" data-key="${key}"></script>`;
+          document.getElementById('bot-embed-snippet').textContent = snippet;
+          document.getElementById('bot-embed-box').style.display = 'block';
+          showToast('Widget key generated — copy snippet now');
+          loadTenantKeysList(tenantId);
+        } catch (err) {
+          showToast('Key error: ' + err.message);
+        }
+      };
+      card.appendChild(genBtn);
+      list.appendChild(card);
+    }
+  } catch (_) {
+    list.innerHTML = '<div class="empty-note">Failed to load bots.</div>';
+  }
+}
+
+document.getElementById('bot-embed-copy-btn')?.addEventListener('click', async () => {
+  const txt = document.getElementById('bot-embed-snippet').textContent || '';
+  if (!txt) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast('Embed snippet copied');
+  } catch (_) {
+    showToast('Copy manually from the box');
+  }
+});
+
+document.getElementById('bot-create-btn')?.addEventListener('click', async () => {
+  if (!activeBotsTenantId) return;
+  const name = document.getElementById('bot-name-input').value.trim();
+  if (!name) { showToast('Bot name required'); return; }
+  const model = document.getElementById('bot-model-input').value.trim() || 'auto';
+  const primary_color = document.getElementById('bot-color-input').value.trim() || '#e0a458';
+  const greeting = document.getElementById('bot-greeting-input').value.trim() || 'Hi! How can I help you today?';
+  const strict_rag = document.getElementById('bot-strict-rag-input').checked;
+  try {
+    await apiFetch('/v1/bots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tenant_id: activeBotsTenantId, name, model, primary_color, greeting, strict_rag }),
+    });
+    document.getElementById('bot-name-input').value = '';
+    showToast(`Created bot "${name}"`);
+    loadBotsList(activeBotsTenantId);
+  } catch (e) {
+    showToast('Create bot failed: ' + e.message);
+  }
+});
+
+async function loadTenantKeysList(tenantId) {
+  const list = document.getElementById('bots-keys-list');
+  if (!list) return;
+  try {
+    const data = await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/keys`);
+    const keys = data.keys || [];
+    list.innerHTML = '';
+    if (!keys.length) {
+      list.innerHTML = '<div class="empty-note" style="padding:10px;">No keys created yet.</div>';
+      return;
+    }
+    keys.forEach(k => {
+      const card = document.createElement('div');
+      card.className = 'list-card';
+      card.style.cursor = 'default';
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      info.style.minWidth = '0';
+      const title = document.createElement('div');
+      title.style.fontFamily = 'var(--font-mono)';
+      title.style.fontSize = '11.5px';
+      title.textContent = `${k.key_prefix}… (${k.key_type})`;
+      const meta = document.createElement('div');
+      meta.className = 'model-size';
+      meta.textContent = `${k.name || 'unnamed'}${k.revoked ? ' · revoked' : ''}`;
+      info.appendChild(title);
+      info.appendChild(meta);
+      card.appendChild(info);
+
+      if (!k.revoked) {
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'remove-provider-btn';
+        revBtn.textContent = 'Revoke';
+        revBtn.onclick = async () => {
+          if (!confirm(`Revoke key "${k.key_prefix}…"?`)) return;
+          try {
+            await apiFetch(`/v1/keys/${encodeURIComponent(k.id)}`, { method: 'DELETE' });
+            showToast('Key revoked');
+            loadTenantKeysList(tenantId);
+          } catch (err) {
+            showToast('Revoke failed: ' + err.message);
+          }
+        };
+        card.appendChild(revBtn);
+      }
+      list.appendChild(card);
+    });
+  } catch (_) {
+    list.innerHTML = '<div class="empty-note" style="padding:10px;">Failed to load keys.</div>';
+  }
+}
+
+async function loadByokProvidersList(tenantId) {
+  const list = document.getElementById('byok-providers-list');
+  if (!list) return;
+  try {
+    const data = await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/providers`);
+    const items = data.providers || [];
+    list.innerHTML = '';
+    if (!items.length) {
+      list.innerHTML = '<div class="empty-note" style="padding:6px;">No BYOK keys — bots use global server keys.</div>';
+      return;
+    }
+    items.forEach(p => {
+      const row = document.createElement('div');
+      row.className = 'list-card';
+      row.style.cursor = 'default';
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      info.textContent = `${p.provider_name} (${p.provider_type})`;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'remove-provider-btn';
+      del.textContent = 'Remove';
+      del.onclick = async () => {
+        if (!confirm(`Remove BYOK key for "${p.provider_name}"?`)) return;
+        try {
+          await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/providers/${encodeURIComponent(p.provider_name)}`, { method: 'DELETE' });
+          showToast(`Removed BYOK key for ${p.provider_name}`);
+          loadByokProvidersList(tenantId);
+        } catch (err) {
+          showToast('Remove failed: ' + err.message);
+        }
+      };
+      row.appendChild(info);
+      row.appendChild(del);
+      list.appendChild(row);
+    });
+  } catch (_) {
+    list.innerHTML = '<div class="empty-note" style="padding:6px;">Failed to load BYOK keys.</div>';
+  }
+}
+
+document.getElementById('byok-save-btn')?.addEventListener('click', async () => {
+  if (!activeBotsTenantId) return;
+  const provider_name = document.getElementById('byok-provider-name').value.trim();
+  const provider_type = document.getElementById('byok-provider-type').value;
+  const base_url = document.getElementById('byok-base-url').value.trim() || null;
+  const api_key = document.getElementById('byok-api-key').value.trim();
+  if (!provider_name || !api_key) {
+    showToast('Provider name and API key required');
+    return;
+  }
+  try {
+    await apiFetch(`/v1/tenants/${encodeURIComponent(activeBotsTenantId)}/providers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider_name, provider_type, base_url, api_key }),
+    });
+    document.getElementById('byok-api-key').value = '';
+    showToast(`Saved encrypted BYOK key for ${provider_name}`);
+    loadByokProvidersList(activeBotsTenantId);
+  } catch (e) {
+    showToast('BYOK save failed: ' + e.message);
+  }
+});
 
 // ── Add Provider Modal ─────────────────────────────────────────
 

@@ -257,7 +257,14 @@ class TestProductionRoutes(unittest.TestCase):
         html = index_resp.text
         script_pos = html.find("/static/App.js")
         self.assertGreater(script_pos, 0)
-        for token in ('id="health-dot"', 'id="memory-modal"', 'id="library-modal"', 'id="settings-modal"', 'id="pdf-gen-modal"', 'id="thread-search-input"', 'id="reset-cooldowns-btn"', "App.js?v=22"):
+        for token in (
+            'id="health-dot"', 'id="memory-modal"', 'id="library-modal"',
+            'id="settings-modal"', 'id="pdf-gen-modal"', 'id="budget-modal"',
+            'id="set-tab-bots"', 'id="bots-list"', 'id="bots-keys-list"',
+            'id="bot-embed-snippet"', 'id="byok-save-btn"', 'id="byok-providers-list"',
+            'id="bot-doc-file-input"', 'id="thread-search-input"',
+            'id="reset-cooldowns-btn"', "App.js?v=24",
+        ):
             pos = html.find(token)
             self.assertGreater(pos, -1, f"Missing {token}")
             if "-modal" in token:
@@ -384,6 +391,240 @@ class TestProductionRoutes(unittest.TestCase):
         finally:
             temp_store.close()
             main_mod.bot.store = orig_store
+
+    def test_list_tenant_keys_metadata_only_and_isolation(self):
+        t_a = self.client.post("/v1/tenants", json={"name": "Keys A"}).json()["tenant"]
+        t_b = self.client.post("/v1/tenants", json={"name": "Keys B"}).json()["tenant"]
+        k_a = self.client.post(f"/v1/tenants/{t_a['id']}/keys", json={"key_type": "admin", "name": "a-admin"}).json()["key"]
+        headers_a = {"X-API-Key": k_a["api_key"]}
+
+        r_list = self.client.get(f"/v1/tenants/{t_a['id']}/keys", headers=headers_a)
+        self.assertEqual(r_list.status_code, 200)
+        keys = r_list.json()["keys"]
+        self.assertEqual(len(keys), 1)
+        self.assertNotIn("key_hash", keys[0])
+        self.assertNotIn("api_key", keys[0])
+        self.assertEqual(keys[0]["key_prefix"], k_a["key_prefix"])
+
+        # Cross-tenant denied
+        self.assertEqual(self.client.get(f"/v1/tenants/{t_b['id']}/keys", headers=headers_a).status_code, 403)
+
+    def test_widget_chat_stream_sse_history_and_usage(self):
+        import json as _json
+        from app.core.storage import SQLiteStore
+
+        tenant = main_mod.tenancy.create_tenant(
+            "Stream Co",
+            allowed_modules=["chat"],
+            allowed_origins=["https://stream.example"],
+            monthly_token_limit=50000,
+            rate_limit_rpm=30,
+        )
+        bot_info = main_mod.tenancy.create_bot(tenant["id"], "Stream Bot", model="fake-model")
+        wkey = main_mod.tenancy.create_api_key(tenant["id"], key_type="widget", bot_id=bot_info["id"])
+
+        seen_msgs = []
+        fake_provider = MagicMock()
+        def _fake_stream(messages, stream=True):
+            seen_msgs.append(messages)
+            yield "Hello "
+            yield "stream!"
+        fake_provider.chat_stream.side_effect = _fake_stream
+
+        orig_store = main_mod.bot.store
+        temp_store = SQLiteStore(db_path=os.path.join(self._tmpdir.name, "widget_stream.db"))
+        main_mod.bot.store = temp_store
+        try:
+            with patch.object(main_mod.bot.provider_manager, "get_provider", return_value=fake_provider):
+                r1 = self.client.post(
+                    "/v1/widget/chat/stream",
+                    json={"message": "First turn"},
+                    headers={"X-API-Key": wkey["api_key"], "Origin": "https://stream.example"},
+                )
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.headers.get("access-control-allow-origin"), "https://stream.example")
+                events = []
+                for line in r1.text.splitlines():
+                    if line.startswith("data: ") and line[6:].strip() != "[DONE]":
+                        events.append(_json.loads(line[6:].strip()))
+                tokens = "".join(e.get("token", "") for e in events)
+                self.assertEqual(tokens, "Hello stream!")
+                done_ev = next(e for e in events if e.get("type") == "done")
+                sid = done_ev["session_id"]
+
+                # Second turn replays persisted history
+                fake_provider.chat_stream.side_effect = lambda messages, stream=True: (seen_msgs.append(messages) or iter(["Again!"]))
+                r2 = self.client.post(
+                    "/v1/widget/chat/stream",
+                    json={"message": "Second turn", "session_id": sid},
+                    headers={"X-API-Key": wkey["api_key"], "Origin": "https://stream.example"},
+                )
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(len(seen_msgs[1]), 4)
+                self.assertEqual(seen_msgs[1][2]["content"], "Hello stream!")
+
+                usage = self.client.get(f"/v1/bots/{bot_info['id']}/usage?tenant_id={tenant['id']}")
+                self.assertGreater(usage.json()["totals"]["chat_tokens"], 0)
+        finally:
+            temp_store.close()
+            main_mod.bot.store = orig_store
+
+    def test_byok_provider_keys_and_widget_routing(self):
+        import sqlite3
+        t_a = self.client.post("/v1/tenants", json={"name": "BYOK A", "allowed_origins": ["https://a.example"]}).json()["tenant"]
+        t_b = self.client.post("/v1/tenants", json={"name": "BYOK B"}).json()["tenant"]
+        k_a = self.client.post(f"/v1/tenants/{t_a['id']}/keys", json={"key_type": "admin"}).json()["key"]
+        headers_a = {"X-API-Key": k_a["api_key"]}
+
+        # Save encrypted BYOK key for tenant A
+        r_save = self.client.post(
+            f"/v1/tenants/{t_a['id']}/providers",
+            json={
+                "provider_name": "groq",
+                "provider_type": "openai_compatible",
+                "base_url": "https://api.groq.com/openai/v1",
+                "api_key": "gsk_secret_tenant_key_1234567890",
+            },
+            headers=headers_a,
+        )
+        self.assertEqual(r_save.status_code, 200)
+        self.assertNotIn("api_key", r_save.json()["provider"])
+
+        # Confirm plaintext is NOT in SQLite
+        conn = sqlite3.connect(self.db_path)
+        enc_val = conn.execute("SELECT api_key_enc FROM tenant_provider_keys WHERE tenant_id = ?", (t_a["id"],)).fetchone()[0]
+        conn.close()
+        self.assertNotIn("gsk_secret_tenant_key", enc_val)
+
+        # List returns metadata only and isolates cross-tenant access
+        r_list = self.client.get(f"/v1/tenants/{t_a['id']}/providers", headers=headers_a)
+        self.assertEqual(r_list.status_code, 200)
+        self.assertEqual(r_list.json()["providers"][0]["provider_name"], "groq")
+        self.assertNotIn("api_key_enc", r_list.json()["providers"][0])
+        self.assertEqual(self.client.get(f"/v1/tenants/{t_b['id']}/providers", headers=headers_a).status_code, 403)
+
+        # Widget provider resolution uses tenant A's BYOK key instead of global ProviderManager
+        bot_a = main_mod.tenancy.create_bot(t_a["id"], "BYOK Bot", model="groq:llama-3.3-70b-versatile")
+        wkey_a = main_mod.tenancy.create_api_key(t_a["id"], key_type="widget", bot_id=bot_a["id"])
+        seen_api_keys = []
+
+        class FakeByokProvider:
+            def __init__(self, model_id, api_key=None, base_url=None):
+                seen_api_keys.append((model_id, api_key, base_url))
+
+            def chat_stream(self, messages, stream=True):
+                yield "BYOK reply"
+
+        from app.core.storage import SQLiteStore
+        orig_store = main_mod.bot.store
+        temp_store = SQLiteStore(db_path=os.path.join(self._tmpdir.name, "byok_sess.db"))
+        main_mod.bot.store = temp_store
+        try:
+            with patch.dict("app.core.providers.manager.PROVIDER_CLASSES", {"openai_compatible": FakeByokProvider}):
+                r_chat = self.client.post(
+                    "/v1/widget/chat",
+                    json={"message": "Hello"},
+                    headers={"X-API-Key": wkey_a["api_key"], "Origin": "https://a.example"},
+                )
+            self.assertEqual(r_chat.status_code, 200)
+            self.assertEqual(r_chat.json()["reply"], "BYOK reply")
+            self.assertEqual(seen_api_keys[0][1], "gsk_secret_tenant_key_1234567890")
+        finally:
+            temp_store.close()
+            main_mod.bot.store = orig_store
+
+        self.assertEqual(self.client.delete(f"/v1/tenants/{t_a['id']}/providers/groq", headers=headers_a).status_code, 200)
+
+    def test_bot_document_upload_and_bm25_strict_rag(self):
+        import shutil
+        from app.core.storage import SQLiteStore
+
+        tenant = main_mod.tenancy.create_tenant("Docs Co", allowed_modules=["chat", "rag"], allowed_origins=["https://docs.example"])
+        bot_info = main_mod.tenancy.create_bot(tenant["id"], "FAQ Bot", model="fake-model", strict_rag=True)
+        wkey = main_mod.tenancy.create_api_key(tenant["id"], key_type="widget", bot_id=bot_info["id"])
+        docs_dir = main_mod._bot_docs_dir(tenant["id"], bot_info["id"])
+        orig_store = main_mod.bot.store
+        temp_store = SQLiteStore(db_path=os.path.join(self._tmpdir.name, "docs_sess.db"))
+        main_mod.bot.store = temp_store
+        seen_msgs = []
+        fake_provider = MagicMock()
+        fake_provider.chat_stream.side_effect = lambda messages, stream=True: (seen_msgs.append(messages) or iter(["From FAQ"]))
+        try:
+            with patch("app.utils.compat.embed_or_none", return_value=None):
+                r_up = self.client.post(
+                    f"/v1/bots/{bot_info['id']}/documents?tenant_id={tenant['id']}",
+                    files={"file": ("shipping.md", b"# Shipping\nExpress delivery takes 2 business days.", "text/markdown")},
+                )
+                self.assertEqual(r_up.status_code, 200)
+                self.assertEqual(r_up.json()["document"]["original_name"], "shipping.md")
+
+                r_list = self.client.get(f"/v1/bots/{bot_info['id']}/documents?tenant_id={tenant['id']}")
+                self.assertEqual(r_list.status_code, 200)
+                self.assertEqual(len(r_list.json()["documents"]), 1)
+
+                # Even with vector embeddings offline, BM25 sidecar fallback recalls the chunk!
+                with patch.object(main_mod.bot.provider_manager, "get_provider", return_value=fake_provider), \
+                     patch("app.main.is_module_enabled", return_value=True):
+                    r_chat = self.client.post(
+                        "/v1/widget/chat",
+                        json={"message": "How long does express shipping take?"},
+                        headers={"X-API-Key": wkey["api_key"], "Origin": "https://docs.example"},
+                    )
+                self.assertEqual(r_chat.status_code, 200)
+                self.assertIn("2 business days", seen_msgs[0][0]["content"])
+        finally:
+            temp_store.close()
+            main_mod.bot.store = orig_store
+            if os.path.isdir(docs_dir):
+                shutil.rmtree(docs_dir, ignore_errors=True)
+            parent_dir = os.path.dirname(docs_dir)
+            if os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                os.rmdir(parent_dir)
+
+    def test_widget_pre_token_failover(self):
+        from app.core.providers.base import RATE_LIMIT, ProviderError
+        from app.core.providers.model_router import ModelRouter
+        from app.core.storage import SQLiteStore
+
+        tenant = main_mod.tenancy.create_tenant("Failover Co", allowed_modules=["chat"], allowed_origins=["https://f.example"])
+        bot_info = main_mod.tenancy.create_bot(tenant["id"], "Auto Bot", model="auto")
+        wkey = main_mod.tenancy.create_api_key(tenant["id"], key_type="widget", bot_id=bot_info["id"])
+
+        class BadProv:
+            supports_vision = False
+            supports_native_pdf = False
+            supports_native_tools = False
+            def chat_stream(self, messages, stream=True):
+                raise ProviderError("429 busy", code=RATE_LIMIT, provider="bad")
+
+        class GoodProv:
+            supports_vision = False
+            supports_native_pdf = False
+            supports_native_tools = False
+            def chat_stream(self, messages, stream=True):
+                yield "Backup succeeded!"
+
+        temp_router = ModelRouter(db_path=os.path.join(self._tmpdir.name, "wf_router.db"))
+        temp_store = SQLiteStore(db_path=os.path.join(self._tmpdir.name, "wf_store.db"))
+        orig_router, orig_store = main_mod.bot.model_router, main_mod.bot.store
+        main_mod.bot.model_router, main_mod.bot.store = temp_router, temp_store
+        temp_router.set_model_budget("m:bad", tpm_limit=50000, daily_limit=500000)
+        temp_router.set_model_budget("m:good", tpm_limit=10000, daily_limit=100000)
+        try:
+            with patch.object(main_mod.bot, "get_available_models", return_value=["m:bad", "m:good"]), \
+                 patch.object(main_mod.bot.provider_manager, "get_provider", side_effect=lambda mid: BadProv() if mid == "m:bad" else GoodProv()):
+                r = self.client.post(
+                    "/v1/widget/chat",
+                    json={"message": "hello"},
+                    headers={"X-API-Key": wkey["api_key"], "Origin": "https://f.example"},
+                )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["reply"], "Backup succeeded!")
+            self.assertGreater(temp_router.get_model_status("m:bad")["cooldown_seconds"], 0)
+        finally:
+            temp_router.close()
+            temp_store.close()
+            main_mod.bot.model_router, main_mod.bot.store = orig_router, orig_store
 
 
 if __name__ == "__main__":

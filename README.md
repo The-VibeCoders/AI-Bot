@@ -40,10 +40,12 @@ Doremon is a modular, local-first AI engine with a FastAPI backend, a minimalist
   - **Full chat transcripts are preserved forever** (only the LLM prompt window is bounded to `STM_WINDOW` with an `[Earlier Conversation Summary]` of older turns).
   - Explicit cues (*"remember that..."*, *"always use..."*) promote to Fact Memory.
 - **Minimal Obsidian Web UI (Hermes-Inspired):**
-  - Matte obsidian/amber dark theme with thin-stroke inline SVGs, collapsible sidebar with **thread search** and **`⋯` Rename / Delete** menu, clickable active model pill with live token/cooldown badges, unified tabbed **Memory** (`Pinned Facts` | `Recent Vectors`) and **Settings** (`Models` | `Providers` | `System`) modals, **Library** modal (`Images` | `PDFs`), **`+` composer menu** (Upload file, Generate image, Generate PDF, Edit image), and morphing **Send / Stop** button.
+  - Matte obsidian/amber dark theme with thin-stroke inline SVGs, collapsible sidebar with **thread search** and **`⋯` Rename / Delete** menu, clickable active model pill with live token/cooldown badges and **Budget** editor, unified tabbed **Memory** (`Pinned Facts` | `Recent Vectors`) and **Settings** (`Models` | `Providers` | `Bots` | `System`) modals, **Library** modal (`Images` | `PDFs`), **`+` composer menu** (Upload file, Generate image, Generate PDF, Edit image), and morphing **Send / Stop** button.
 - **Multi-Tenancy, Embeddable Website Widget & Docker:**
   - SQLite-backed tenants, bots, **SHA-256 hashed API keys** (`sk_live_` admin, `pk_live_` widget), sliding-window RPM rate limiting, monthly token quotas, and usage metering under `/v1/*`.
-  - Self-contained Shadow DOM widget (`static/widget.js`) with Origin allowlisting, dynamic CORS middleware, persistent multi-turn widget sessions, and tenant-scoped `strict_rag` retrieval.
+  - Self-contained Shadow DOM widget (`static/widget.js`) with **SSE streaming**, **page-aware context (`page_url` / `page_title`)**, **clickable source citations**, Origin allowlisting, dynamic CORS middleware, persistent multi-turn widget sessions, **pre-token `auto` failover**, **BYOK encrypted per-tenant provider keys**, and tenant-scoped `strict_rag` retrieval (vector + offline BM25 fallback).
+  - Controlled same-domain **website crawler** (`app/services/crawler_service.py`: `sitemap.xml` + BFS, `robots.txt`, SSRF public-IP checks, SHA-256 skip unchanged pages, include/exclude paths) + bot **guardrails** (`fallback_message`, `blocked_topics`, `max_reply_sentences`).
+  - Standalone 3-step customer onboarding UI at **`/portal`** (`static/portal.html` + `static/portal.js`).
   - Includes `Dockerfile` (CPU), `Dockerfile.gpu` (CUDA 12.4), `docker-compose.yml`, and `.github/workflows/ci.yml`.
 
 ## Tech Stack
@@ -93,6 +95,7 @@ AI-Bot/
 │   │   └── coding_agent.py               # Self-verifying coding agent tools
 │   ├── services/
 │   │   ├── hybrid_search.py              # BM25, RRF fusion, SHA-256 hashing
+│   │   ├── crawler_service.py            # Controlled same-domain website crawler (robots/sitemap/SSRF)
 │   │   ├── image_service.py              # VRAM-aware Stable Diffusion txt2img / img2img
 │   │   ├── image_editing.py              # Pillow CPU image editor
 │   │   ├── pdf_gen_service.py            # Markdown -> styled multi-page PDF generator
@@ -107,8 +110,11 @@ AI-Bot/
 │   ├── index.html                        # Minimal obsidian SPA frontend
 │   ├── styles.css                        # Unified design tokens & modal system
 │   ├── App.js                            # Composer, streaming, modals, router badges, chat menu
+│   ├── portal.html                       # Standalone 3-step website bot customer portal
+│   ├── portal.js                         # Portal crawl, guardrails, BYOK, and embed logic
 │   └── widget.js                         # Self-contained Shadow DOM embeddable chat widget
-├── tests/                                # 19 unit test suites (112 tests)
+├── tests/                                # 20 unit test suites (121 tests)
+├── .env.example                          # Production environment template
 ├── .github/workflows/ci.yml              # GitHub Actions CI (tests + chat-only boot check)
 ├── Dockerfile                            # CPU image (python:3.13-slim)
 ├── Dockerfile.gpu                        # GPU image (CUDA 12.4 runtime)
@@ -182,12 +188,12 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 
 ## Key API Endpoints
 
-- **Chat & Health:** `GET /health`, `GET /chat` (SSE), `POST /cancel`
+- **Chat & Health:** `GET /health`, `GET /ready`, `GET /portal`, `GET /chat` (SSE), `POST /cancel`
 - **Models, Routing & Providers:** `GET /models`, `GET /models/status`, `POST /models/switch`, `POST /models/budget`, `POST /models/reset-cooldown`, `POST /models/add`, `POST /models/remove`, `POST /models/pull`, `GET /providers`, `POST /providers/add`, `POST /providers/remove`
 - **Files, Library, PDFs & Memory:** `POST /upload`, `GET /uploads/{filename}`, `GET /images`, `GET /pdfs`, `POST /pdf/generate`, `GET /pdfs/{filename}`, `GET /memory/stats`, `GET /memory/recent`, `DELETE /memory/context`, `DELETE /memory/wipe`, `GET/POST /memory/facts`, `DELETE /memory/facts/{fact_id}`
 - **Images:** `POST /draw`, `GET /images/{filename}`, `POST /image/upload`, `POST /image/edit`, `POST /image/ai-edit`
 - **Sessions, Projects & Coding Agent:** `GET /sessions`, `POST /sessions/new`, `POST/PATCH/DELETE /sessions/{session_id}`, `GET /personalities`, `POST /personalities/switch`, `GET /work-dir`, `POST /work-dir/set`, `GET /projects`, `POST /projects/switch`, `DELETE /projects/{project_id}`, `POST /git/undo`, `POST /git/redo`, `POST /approve/{req_id}`
-- **Multi-Tenancy & Embeddable Widget:** `GET/POST /v1/tenants`, `GET /v1/tenants/{tenant_id}`, `POST /v1/tenants/{tenant_id}/keys`, `DELETE /v1/keys/{key_id}`, `GET/POST /v1/bots`, `GET /v1/bots/{bot_id}/usage`, `GET /v1/widget/config`, `POST /v1/widget/chat`
+- **Multi-Tenancy, Crawler & Embeddable Widget:** `GET/POST /v1/tenants`, `GET /v1/tenants/{tenant_id}`, `GET/POST /v1/tenants/{tenant_id}/keys`, `DELETE /v1/keys/{key_id}`, `GET/POST /v1/tenants/{tenant_id}/providers`, `DELETE /v1/tenants/{tenant_id}/providers/{provider_name}`, `GET/POST /v1/bots`, `PATCH /v1/bots/{bot_id}`, `POST /v1/bots/{bot_id}/crawl`, `GET /v1/bots/{bot_id}/crawl/{job_id}`, `GET /v1/bots/{bot_id}/pages`, `DELETE /v1/bots/{bot_id}/pages/{page_id}`, `GET/POST /v1/bots/{bot_id}/documents`, `DELETE /v1/bots/{bot_id}/documents/{filename}`, `GET /v1/bots/{bot_id}/usage`, `GET /v1/widget/config`, `POST /v1/widget/chat`, `POST /v1/widget/chat/stream`
 
 ## CLI Commands
 
@@ -208,7 +214,7 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Currently **112 unit tests** covering security/path guards, provider adapters & native tool calling, raw rate-limit header capture, token-aware `ModelRouter` & auto-failover, multi-tenancy/widget CORS/history/strict RAG, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, full-history preservation, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
+Currently **121 unit tests** covering security/path guards, provider adapters & native tool calling, raw rate-limit header capture, token-aware `ModelRouter` & auto-failover, multi-tenancy/BYOK encrypted keys/same-domain website crawler/SHA-256 dedup/guardrails/page-aware citations/bot doc upload & deletion/BM25 `strict_rag`/widget CORS/SSE streaming/pre-token failover, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, full-history preservation, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
 
 ## License
 

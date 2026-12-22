@@ -356,6 +356,8 @@ class ModelRouter:
                 "cooldown_seconds": cooldown_left,
                 "remaining_tokens": rem_tokens,
                 "limit_tokens": limit_tokens,
+                "tpm_limit": tpm_limit,
+                "daily_limit": daily_limit,
                 "source": source,
                 "used_1m": used_1m,
                 "used_today": used_day,

@@ -128,11 +128,65 @@ class TenancyStore:
                 FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS tenant_provider_keys (
+                tenant_id TEXT NOT NULL,
+                provider_name TEXT NOT NULL,
+                provider_type TEXT NOT NULL,
+                base_url TEXT,
+                api_key_enc TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (tenant_id, provider_name),
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_pages (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                chars INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                UNIQUE (bot_id, url),
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+                FOREIGN KEY (bot_id) REFERENCES bots(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS crawl_jobs (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                start_url TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                pages_found INTEGER NOT NULL DEFAULT 0,
+                pages_indexed INTEGER NOT NULL DEFAULT 0,
+                pages_skipped INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+                FOREIGN KEY (bot_id) REFERENCES bots(id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_bots_tenant ON bots(tenant_id);
+            CREATE INDEX IF NOT EXISTS idx_bot_pages_bot ON bot_pages(bot_id);
+            CREATE INDEX IF NOT EXISTS idx_crawl_jobs_bot ON crawl_jobs(bot_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_keys_hash ON api_keys(key_hash);
             CREATE INDEX IF NOT EXISTS idx_usage_tenant_time ON usage_events(tenant_id, created_at);
             """
         )
+        # Safe additive migrations for existing databases
+        bot_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(bots)").fetchall()}
+        migrations = (
+            ("fallback_message", "TEXT NOT NULL DEFAULT ''"),
+            ("blocked_topics", "TEXT NOT NULL DEFAULT ''"),
+            ("max_reply_sentences", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col, ddl in migrations:
+            if col not in bot_cols:
+                self._conn.execute(f"ALTER TABLE bots ADD COLUMN {col} {ddl}")
         self._conn.commit()
 
     def close(self):
@@ -207,19 +261,56 @@ class TenancyStore:
         greeting: str = "Hi! How can I help you today?",
         primary_color: str = "#6b5bff",
         strict_rag: bool = False,
+        fallback_message: str = "",
+        blocked_topics: str = "",
+        max_reply_sentences: int = 0,
     ) -> dict:
         bid = f"bot_{uuid.uuid4().hex[:12]}"
         now = time.time()
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO bots (id, tenant_id, name, system_prompt, model, greeting, primary_color, strict_rag, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO bots (
+                    id, tenant_id, name, system_prompt, model, greeting, primary_color,
+                    strict_rag, fallback_message, blocked_topics, max_reply_sentences, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (bid, tenant_id, name.strip(), system_prompt, model, greeting, primary_color, int(bool(strict_rag)), now),
+                (
+                    bid, tenant_id, name.strip(), system_prompt, model, greeting, primary_color,
+                    int(bool(strict_rag)), fallback_message or "", blocked_topics or "",
+                    max(0, int(max_reply_sentences or 0)), now,
+                ),
             )
             self._conn.commit()
         return self.get_bot(tenant_id, bid)
+
+    def update_bot(self, tenant_id: str, bot_id: str, **fields) -> dict | None:
+        allowed = {
+            "name", "system_prompt", "model", "greeting", "primary_color",
+            "strict_rag", "fallback_message", "blocked_topics", "max_reply_sentences",
+        }
+        updates = {}
+        for k, v in fields.items():
+            if k not in allowed or v is None:
+                continue
+            if k == "strict_rag":
+                updates[k] = int(bool(v))
+            elif k == "max_reply_sentences":
+                updates[k] = max(0, int(v))
+            elif isinstance(v, str):
+                updates[k] = v.strip() if k in ("name", "model", "primary_color") else v
+            else:
+                updates[k] = v
+        if not updates:
+            return self.get_bot(tenant_id, bot_id)
+        set_sql = ", ".join(f"{k} = ?" for k in updates)
+        params = list(updates.values()) + [bot_id, tenant_id]
+        with self._lock:
+            cur = self._conn.execute(f"UPDATE bots SET {set_sql} WHERE id = ? AND tenant_id = ?", params)
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_bot(tenant_id, bot_id)
 
     def get_bot(self, tenant_id: str, bot_id: str) -> dict | None:
         with self._lock:
@@ -322,6 +413,25 @@ class TenancyStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def list_api_keys(self, tenant_id: str) -> list[dict]:
+        """Return API key metadata only (never exposes key_hash or plaintext)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, tenant_id, key_prefix, key_type, bot_id, name, revoked, created_at
+                FROM api_keys
+                WHERE tenant_id = ?
+                ORDER BY created_at DESC
+                """,
+                (tenant_id,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["revoked"] = bool(item["revoked"])
+                out.append(item)
+            return out
+
     # ── Usage Metering & Quotas ──────────────────────────────────────
 
     def record_usage(
@@ -354,3 +464,193 @@ class TenancyStore:
             rows = self._conn.execute(sql, params).fetchall()
         totals = {r["event_type"]: int(r["total"] or 0) for r in rows}
         return {"tenant_id": tenant_id, "bot_id": bot_id, "totals": totals}
+
+    # ── BYOK Per-Tenant Encrypted Provider Keys ──────────────────────
+
+    def save_tenant_provider_key(
+        self,
+        tenant_id: str,
+        provider_name: str,
+        provider_type: str,
+        api_key: str,
+        base_url: str | None = None,
+    ) -> dict:
+        from app.core.providers.key_store import _encrypt
+
+        name = provider_name.strip().lower()
+        ptype = provider_type.strip().lower()
+        if not name or not api_key.strip():
+            raise ValueError("provider_name and api_key are required")
+        enc = _encrypt(api_key.strip())
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO tenant_provider_keys (tenant_id, provider_name, provider_type, base_url, api_key_enc, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id, provider_name) DO UPDATE SET
+                    provider_type = excluded.provider_type,
+                    base_url = excluded.base_url,
+                    api_key_enc = excluded.api_key_enc,
+                    updated_at = excluded.updated_at
+                """,
+                (tenant_id, name, ptype, (base_url or "").strip() or None, enc, now),
+            )
+            self._conn.commit()
+        return {
+            "tenant_id": tenant_id,
+            "provider_name": name,
+            "provider_type": ptype,
+            "base_url": (base_url or "").strip() or None,
+            "has_key": True,
+            "updated_at": now,
+        }
+
+    def list_tenant_provider_keys(self, tenant_id: str) -> list[dict]:
+        """Return BYOK provider metadata only (never exposes plaintext or ciphertext)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT tenant_id, provider_name, provider_type, base_url, updated_at
+                FROM tenant_provider_keys
+                WHERE tenant_id = ?
+                ORDER BY provider_name ASC
+                """,
+                (tenant_id,),
+            ).fetchall()
+            return [{**dict(r), "has_key": True} for r in rows]
+
+    def get_tenant_provider_key(self, tenant_id: str, provider_name: str) -> dict | None:
+        from app.core.providers.key_store import _decrypt
+
+        name = provider_name.strip().lower()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tenant_provider_keys WHERE tenant_id = ? AND provider_name = ?",
+                (tenant_id, name),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "provider_name": row["provider_name"],
+                "provider_type": row["provider_type"],
+                "base_url": row["base_url"],
+                "api_key": _decrypt(row["api_key_enc"]),
+            }
+
+    def delete_tenant_provider_key(self, tenant_id: str, provider_name: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tenant_provider_keys WHERE tenant_id = ? AND provider_name = ?",
+                (tenant_id, provider_name.strip().lower()),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ── Crawled Pages & Crawl Jobs ───────────────────────────────────
+
+    def get_bot_page_hashes(self, tenant_id: str, bot_id: str) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT url, content_hash FROM bot_pages WHERE tenant_id = ? AND bot_id = ?",
+                (tenant_id, bot_id),
+            ).fetchall()
+            return {r["url"]: r["content_hash"] for r in rows}
+
+    def upsert_bot_page(
+        self,
+        tenant_id: str,
+        bot_id: str,
+        url: str,
+        title: str,
+        filename: str,
+        content_hash: str,
+        chars: int,
+    ) -> dict:
+        pid = f"pg_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO bot_pages (id, tenant_id, bot_id, url, title, filename, content_hash, chars, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, url) DO UPDATE SET
+                    title = excluded.title,
+                    filename = excluded.filename,
+                    content_hash = excluded.content_hash,
+                    chars = excluded.chars,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, tenant_id, bot_id, url, title, filename, content_hash, int(chars), now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM bot_pages WHERE bot_id = ? AND url = ?", (bot_id, url)
+            ).fetchone()
+            return dict(row)
+
+    def list_bot_pages(self, tenant_id: str, bot_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM bot_pages WHERE tenant_id = ? AND bot_id = ? ORDER BY updated_at DESC",
+                (tenant_id, bot_id),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_bot_page(self, tenant_id: str, bot_id: str, page_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bot_pages WHERE id = ? AND tenant_id = ? AND bot_id = ?",
+                (page_id, tenant_id, bot_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_bot_page_by_url(self, tenant_id: str, bot_id: str, url: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bot_pages WHERE tenant_id = ? AND bot_id = ? AND url = ?",
+                (tenant_id, bot_id, url),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def delete_bot_page(self, tenant_id: str, bot_id: str, page_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM bot_pages WHERE id = ? AND tenant_id = ? AND bot_id = ?",
+                (page_id, tenant_id, bot_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def create_crawl_job(self, tenant_id: str, bot_id: str, start_url: str) -> dict:
+        jid = f"crw_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO crawl_jobs (id, tenant_id, bot_id, start_url, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (jid, tenant_id, bot_id, start_url, now, now),
+            )
+            self._conn.commit()
+            return self.get_crawl_job(tenant_id, bot_id, jid)
+
+    def update_crawl_job(self, job_id: str, **fields):
+        allowed = {"status", "pages_found", "pages_indexed", "pages_skipped", "error"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return
+        updates["updated_at"] = time.time()
+        set_sql = ", ".join(f"{k} = ?" for k in updates)
+        with self._lock:
+            self._conn.execute(f"UPDATE crawl_jobs SET {set_sql} WHERE id = ?", list(updates.values()) + [job_id])
+            self._conn.commit()
+
+    def get_crawl_job(self, tenant_id: str, bot_id: str, job_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM crawl_jobs WHERE id = ? AND tenant_id = ? AND bot_id = ?",
+                (job_id, tenant_id, bot_id),
+            ).fetchone()
+            return dict(row) if row else None
