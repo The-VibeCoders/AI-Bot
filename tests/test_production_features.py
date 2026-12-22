@@ -122,6 +122,17 @@ class TestProductionRoutes(unittest.TestCase):
         with patch("app.core.config.AUTH_REQUIRED", True):
             self.assertEqual(self.client.get("/v1/tenants").status_code, 401)
             self.assertEqual(self.client.get("/v1/tenants", headers=headers_a).status_code, 200)
+            # Global mutating routes are also locked behind admin auth
+            self.assertEqual(
+                self.client.post("/providers/add", json={"name": "x", "type": "openai", "api_key": "sk-1"}).status_code,
+                401,
+            )
+            self.assertEqual(self.client.post("/providers/remove?name=x").status_code, 401)
+            self.assertEqual(self.client.post("/models/add", json={"model_id": "m", "provider": "openai"}).status_code, 401)
+            self.assertEqual(self.client.post("/models/remove", json={"model_id": "m"}).status_code, 401)
+            self.assertEqual(self.client.post("/models/reset-cooldown").status_code, 401)
+            self.assertEqual(self.client.post("/models/budget", json={"model_id": "m", "tpm_limit": 1000}).status_code, 401)
+            self.assertEqual(self.client.delete("/memory/wipe").status_code, 401)
 
     def test_widget_config_cors_chat_metering_and_quotas(self):
         tenant = main_mod.tenancy.create_tenant(
@@ -263,7 +274,7 @@ class TestProductionRoutes(unittest.TestCase):
             'id="set-tab-bots"', 'id="bots-list"', 'id="bots-keys-list"',
             'id="bot-embed-snippet"', 'id="byok-save-btn"', 'id="byok-providers-list"',
             'id="bot-doc-file-input"', 'id="thread-search-input"',
-            'id="reset-cooldowns-btn"', "App.js?v=24",
+            'id="reset-cooldowns-btn"', "App.js?v=26",
         ):
             pos = html.find(token)
             self.assertGreater(pos, -1, f"Missing {token}")

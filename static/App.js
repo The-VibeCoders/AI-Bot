@@ -1,5 +1,35 @@
+function getClientId() {
+  let cid = localStorage.getItem('doremon_client_id');
+  if (!cid || cid.length < 8) {
+    const rand = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 20)
+      : Math.random().toString(36).slice(2, 14) + Math.random().toString(36).slice(2, 10);
+    cid = `dev_${rand}`;
+    localStorage.setItem('doremon_client_id', cid);
+  }
+  document.cookie = `doremon_client_id=${encodeURIComponent(cid)}; Path=/; SameSite=Lax`;
+  return cid;
+}
+
+function getTabByokHeaders() {
+  const key = (sessionStorage.getItem('doremon_byok_key') || '').trim();
+  if (!key) return {};
+  const h = { 'X-User-API-Key': key };
+  const prov = (sessionStorage.getItem('doremon_byok_provider') || '').trim();
+  const base = (sessionStorage.getItem('doremon_byok_base_url') || '').trim();
+  const model = (sessionStorage.getItem('doremon_byok_model') || '').trim();
+  if (prov) h['X-User-Provider'] = prov;
+  if (base) h['X-User-Base-URL'] = base;
+  if (model) h['X-User-Model'] = model;
+  return h;
+}
+
+let isSandboxMode = false;
+let enabledModulesSet = new Set(['chat', 'rag', 'pdf_gen', 'images', 'web', 'coding_agent', 'website_bot']);
+
 function apiFetch(url, options = {}) {
-  return fetch(url, options).then(async r => {
+  const headers = Object.assign({ 'X-Client-ID': getClientId() }, options.headers || {});
+  return fetch(url, Object.assign({}, options, { headers })).then(async r => {
     if (!r.ok) {
       const err = await r.json().catch(() => ({detail: r.statusText}));
       throw new Error(err.detail || 'Request failed');
@@ -197,6 +227,22 @@ async function switchPersonality(id) {
 function updatePersonalitySidebarUI() {
   const container = document.getElementById('personality-sidebar-ui');
   if (currentPersonalityId === 'coding_agent') {
+    if (isSandboxMode) {
+      const cid = encodeURIComponent(getClientId());
+      container.innerHTML = `
+<div class="sidebar-section">
+  <div class="section-label">Private Sandbox</div>
+  <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-bottom:8px;">
+    Files created here stay isolated to this browser.
+  </div>
+  <div class="git-row">
+    <a href="/playground" class="tool-btn compact" style="text-decoration:none;text-align:center;">Open Playground</a>
+    <a href="/sandbox/export?client_id=${cid}" target="_blank" rel="noopener" class="tool-btn compact" style="text-decoration:none;text-align:center;">Download ZIP</a>
+  </div>
+</div>`;
+      container.style.display = 'block';
+      return;
+    }
     container.innerHTML = `
 <div class="sidebar-section">
   <div class="section-label">Workspace</div>
@@ -755,29 +801,15 @@ async function sendMessage() {
   updateSendButtonState();
   
   try {
-    const params = new URLSearchParams({ message: text });
+    const params = new URLSearchParams({ message: text, client_id: getClientId() });
     if (currentSessionId) params.set('session_id', currentSessionId);
-    
-    // Send attachments as a comma-separated list
     if (currentAttachments.length > 0) {
       params.set('attachments', currentAttachments.map(a => a.displayName || a.filename).join(','));
     }
-    
-    const source = new EventSource(`/chat?${params}`);
-    currentEventSource = source;
-    source.onmessage = (e) => {
-      if (e.data === '[DONE]') {
-        source.close();
-        setStreamingState(false);
-        currentEventSource = null;
-        activeBotBubble = null;
-        botBubble.classList.remove('streaming');
-        renderCodeBlocks(botBubble);
-        refreshSessions();
-        return;
-      }
+
+    const handleEventPayload = (payload) => {
       try {
-        const d = JSON.parse(e.data);
+        const d = JSON.parse(payload);
         if (d.token) {
           const raw = botBubble.getAttribute('data-raw') + d.token;
           botBubble.setAttribute('data-raw', raw);
@@ -815,7 +847,8 @@ async function sendMessage() {
           name.textContent = d.title || d.filename;
           const link = document.createElement('a');
           link.className = 'pdf-open-btn';
-          link.href = d.url || `/pdfs/${d.filename}`;
+          const pdfUrl = d.url || `/pdfs/${d.filename}`;
+          link.href = isSandboxMode ? `${pdfUrl}?client_id=${encodeURIComponent(getClientId())}` : pdfUrl;
           link.target = '_blank';
           link.rel = 'noopener';
           link.textContent = 'Download PDF';
@@ -835,6 +868,56 @@ async function sendMessage() {
           }
         }
       } catch(_) {}
+    };
+
+    const byokHeaders = getTabByokHeaders();
+    if (byokHeaders['X-User-API-Key']) {
+      const resp = await fetch(`/chat?${params}`, {
+        headers: Object.assign({ 'X-Client-ID': getClientId() }, byokHeaders),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+        throw new Error(err.detail || 'Chat failed');
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const dataStr = line.slice(6).trim();
+          if (dataStr === '[DONE]') continue;
+          handleEventPayload(dataStr);
+        }
+      }
+      setStreamingState(false);
+      currentEventSource = null;
+      activeBotBubble = null;
+      botBubble.classList.remove('streaming');
+      renderCodeBlocks(botBubble);
+      refreshSessions();
+      return;
+    }
+
+    const source = new EventSource(`/chat?${params}`);
+    currentEventSource = source;
+    source.onmessage = (e) => {
+      if (e.data === '[DONE]') {
+        source.close();
+        setStreamingState(false);
+        currentEventSource = null;
+        activeBotBubble = null;
+        botBubble.classList.remove('streaming');
+        renderCodeBlocks(botBubble);
+        refreshSessions();
+        return;
+      }
+      handleEventPayload(e.data);
     };
     source.onerror = () => {
       source.close();
@@ -902,9 +985,27 @@ async function switchSession(id) {
 }
 
 // ── Event Listeners ────────────────────────────────────────────
+const sidebarBackdrop = document.getElementById('sidebar-backdrop');
+function isNarrowViewport() { return window.innerWidth <= 900; }
+function syncSidebarBackdrop() {
+  if (!sidebarBackdrop) return;
+  const open = isNarrowViewport() && !document.body.classList.contains('sidebar-collapsed');
+  sidebarBackdrop.classList.toggle('open', open);
+}
+if (isNarrowViewport()) {
+  document.body.classList.add('sidebar-collapsed');
+}
+syncSidebarBackdrop();
+window.addEventListener('resize', syncSidebarBackdrop);
+
 toggleSidebar.onclick = () => {
   document.body.classList.toggle('sidebar-collapsed');
+  syncSidebarBackdrop();
 };
+sidebarBackdrop?.addEventListener('click', () => {
+  document.body.classList.add('sidebar-collapsed');
+  syncSidebarBackdrop();
+});
 
 document.getElementById('new-chat-btn').onclick = createNewChat;
 
@@ -2258,20 +2359,80 @@ document.getElementById('reset-img-btn').onclick = () => {
 
 
 // ── Health Status, Memory, Library, PDF & Welcome Prompts ─────────
+function applyModuleVisibility(enabledList, sandboxFlag) {
+  isSandboxMode = Boolean(sandboxFlag);
+  enabledModulesSet = new Set(enabledList || []);
+  const showIf = (elId, mod) => {
+    const el = document.getElementById(elId);
+    if (el) el.style.display = enabledModulesSet.has(mod) ? '' : 'none';
+  };
+  showIf('draw-btn', 'images');
+  showIf('img-btn', 'images');
+  showIf('lib-tab-images', 'images');
+  showIf('pdf-gen-menu-btn', 'pdf_gen');
+  showIf('lib-tab-pdfs', 'pdf_gen');
+  showIf('set-tab-bots', 'website_bot');
+  const sbxPill = document.getElementById('sandbox-pill');
+  if (sbxPill) sbxPill.style.display = isSandboxMode ? 'inline-flex' : 'none';
+  const pgLink = document.getElementById('playground-link');
+  if (pgLink) pgLink.style.display = enabledModulesSet.has('coding_agent') ? 'inline-flex' : 'none';
+  if (currentPersonalityId === 'coding_agent') updatePersonalitySidebarUI();
+}
+
+function wireTabByokControls() {
+  const saveBtn = document.getElementById('tab-byok-save-btn');
+  const clearBtn = document.getElementById('tab-byok-clear-btn');
+  const statusEl = document.getElementById('tab-byok-status');
+  const provEl = document.getElementById('tab-byok-provider');
+  const modelEl = document.getElementById('tab-byok-model');
+  const baseEl = document.getElementById('tab-byok-base-url');
+  const keyEl = document.getElementById('tab-byok-key');
+  const syncStatus = () => {
+    if (!statusEl) return;
+    const activeKey = sessionStorage.getItem('doremon_byok_key');
+    statusEl.textContent = activeKey
+      ? `Active for this tab (${sessionStorage.getItem('doremon_byok_provider') || 'openai_compatible'})`
+      : 'Using server default model';
+  };
+  if (provEl && sessionStorage.getItem('doremon_byok_provider')) provEl.value = sessionStorage.getItem('doremon_byok_provider');
+  if (modelEl && sessionStorage.getItem('doremon_byok_model')) modelEl.value = sessionStorage.getItem('doremon_byok_model');
+  if (baseEl && sessionStorage.getItem('doremon_byok_base_url')) baseEl.value = sessionStorage.getItem('doremon_byok_base_url');
+  saveBtn?.addEventListener('click', () => {
+    const k = (keyEl?.value || '').trim();
+    if (!k) { showToast('Enter an API key first'); return; }
+    sessionStorage.setItem('doremon_byok_key', k);
+    sessionStorage.setItem('doremon_byok_provider', provEl?.value || 'openai_compatible');
+    sessionStorage.setItem('doremon_byok_model', (modelEl?.value || '').trim());
+    sessionStorage.setItem('doremon_byok_base_url', (baseEl?.value || '').trim());
+    if (keyEl) keyEl.value = '';
+    syncStatus();
+    showToast('Personal key active for this tab only');
+  });
+  clearBtn?.addEventListener('click', () => {
+    ['doremon_byok_key', 'doremon_byok_provider', 'doremon_byok_model', 'doremon_byok_base_url'].forEach(k => sessionStorage.removeItem(k));
+    if (keyEl) keyEl.value = '';
+    syncStatus();
+    showToast('Cleared personal tab key');
+  });
+  syncStatus();
+}
+wireTabByokControls();
+
 async function refreshHealthStatus() {
   const dot = document.getElementById('health-dot');
   const txt = document.getElementById('health-text');
   const badge = document.getElementById('health-badge');
   if (!dot || !txt) return;
   try {
-    const r = await fetch('/health');
+    const r = await fetch('/health', { headers: { 'X-Client-ID': getClientId() } });
     const data = await r.json();
     const ok = r.ok && data.status === 'ok';
     dot.classList.toggle('online', ok);
     dot.classList.toggle('offline', !ok);
-    txt.textContent = ok ? 'online' : 'issue';
+    txt.textContent = ok ? (data.sandbox_mode ? 'sandbox' : 'online') : 'issue';
+    applyModuleVisibility(data.enabled_modules, data.sandbox_mode);
     if (badge) {
-      badge.title = `Modules: ${(data.enabled_modules || []).join(', ')} | Vectors: ${data.chromadb_records ?? 0} | Ollama: ${data.ollama_reachable ? 'up' : 'down'}`;
+      badge.title = `Modules: ${(data.enabled_modules || []).join(', ')} | Sandbox: ${data.sandbox_mode ? 'on' : 'off'} | Vectors: ${data.chromadb_records ?? 0} | Ollama: ${data.ollama_reachable ? 'up' : 'down'}`;
     }
   } catch (_) {
     dot.classList.remove('online');

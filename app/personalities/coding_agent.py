@@ -573,26 +573,40 @@ class CodingAgentPersonality(BasePersonality):
                 return "[ERROR] Working directory not set or does not exist"
             if not command or not command.strip():
                 return "[ERROR] Shell command cannot be empty"
+
+            from app.core.sandbox import build_safe_sandbox_env, check_sandbox_command, is_path_in_sandbox
+            from app.core.security import is_sandbox_mode
+
+            in_sandbox = is_sandbox_mode() or is_path_in_sandbox(work_dir)
+            timeout_sec = 10 if in_sandbox else 60
+            run_env = None
+            if in_sandbox:
+                blocked = check_sandbox_command(command)
+                if blocked:
+                    return f"[ERROR] {blocked}"
+                run_env = build_safe_sandbox_env(work_dir)
+
             result = subprocess.run(
                 command,
                 shell=True,
                 cwd=work_dir,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=timeout_sec,
+                env=run_env,
             )
             output = ""
             if result.stdout:
-                output += f"stdout:\n{result.stdout[:5000]}"
+                output += f"stdout:\n{result.stdout[:8000 if in_sandbox else 5000]}"
             if result.stderr:
                 if output:
                     output += "\n"
-                output += f"stderr:\n{result.stderr[:5000]}"
+                output += f"stderr:\n{result.stderr[:8000 if in_sandbox else 5000]}"
             if result.returncode != 0:
                 output += f"\n[Exit code: {result.returncode}]"
             return output or "(no output)"
         except subprocess.TimeoutExpired:
-            return "[ERROR] Command timed out after 60 seconds"
+            return f"[ERROR] Command timed out after {timeout_sec} seconds"
         except Exception as e:
             return f"[ERROR] execute_shell: {e}"
 

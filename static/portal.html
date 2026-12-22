@@ -2,16 +2,19 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
 <title>Doremon Bot Portal</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
-<link rel="stylesheet" href="/static/styles.css?v=9"/>
+<link rel="stylesheet" href="/static/styles.css?v=10"/>
 <style>
-  body { overflow: auto; }
-  .portal-shell { max-width: 960px; margin: 0 auto; padding: 28px 20px 64px; }
-  .portal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+  body { overflow: auto; min-height: 100dvh; }
+  .portal-shell {
+    max-width: 960px; margin: 0 auto;
+    padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(56px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+  .portal-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
   .portal-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 22px; }
   .step-card { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--border); cursor: pointer; text-align: left; }
   .step-card.active { border-color: var(--accent-border); background: var(--accent-soft); }
@@ -19,7 +22,13 @@
   .step-title { font-size: 13px; font-weight: 500; margin-top: 2px; color: var(--text); }
   .portal-panel { background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); padding: 20px; }
   .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 720px) { .portal-steps, .grid-2 { grid-template-columns: 1fr; } }
+  @media (max-width: 720px) {
+    .portal-steps, .grid-2 { grid-template-columns: 1fr; }
+    .portal-panel { padding: 14px; }
+    .portal-head .inline-row { width: 100%; flex-wrap: wrap; }
+    .portal-head .select { flex: 1; min-width: 120px; }
+    .input, .select, .textarea { font-size: 16px; }
+  }
 </style>
 </head>
 <body>

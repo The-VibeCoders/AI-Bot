@@ -2,18 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
 <title>Doremon</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22><rect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%2316161b%22/><path d=%22M10 10h6a6 6 0 0 1 0 12h-6z%22 fill=%22none%22 stroke=%22%23e0a458%22 stroke-width=%222.5%22/></svg>">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
-<link rel="stylesheet" href="/static/styles.css?v=9"/>
+<link rel="stylesheet" href="/static/styles.css?v=10"/>
 </head>
 <body>
 
 <div id="app">
+
+<div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
 
 <!-- Sidebar -->
 <aside id="sidebar">
@@ -88,6 +90,8 @@
     </button>
     <div class="header-title" id="header-mode-label">Standard</div>
     <div class="header-actions">
+      <span id="sandbox-pill" class="model-pill" style="display:none;cursor:default;color:var(--accent,#e0a458);border-color:rgba(224,164,88,0.35);" title="Chats, PDFs, and coding files are isolated to this browser">Sandbox · Private</span>
+      <a id="playground-link" class="model-pill" href="/playground" style="display:none;text-decoration:none;" title="Open interactive Coding Agent Sandbox Playground">Playground</a>
       <button type="button" class="model-pill" id="model-pill-btn" title="Switch model">
         <span class="status-dot online" aria-hidden="true"></span>
         <span class="model-pill-label" id="active-model-label">—</span>
@@ -256,6 +260,34 @@
       <div id="set-panel-providers" style="display:none;">
         <div id="providers-list" class="row-list" style="margin-bottom:12px;"></div>
         <button type="button" class="btn primary full" id="add-provider-btn">Add Provider</button>
+        <details class="compact-details" style="margin-top:12px;">
+          <summary class="field-label" style="cursor:pointer;margin:0;">Personal API Key (this browser tab only)</summary>
+          <div style="margin-top:8px;">
+            <div class="empty-note" style="padding:0 0 8px;">Stored strictly in <code>sessionStorage</code> and never saved on the server. Closing this tab clears it.</div>
+            <div class="inline-row field-group">
+              <select class="select" id="tab-byok-provider" style="max-width:160px;">
+                <option value="openai_compatible">OpenAI Compat</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Claude</option>
+                <option value="gemini">Gemini</option>
+                <option value="mistral">Mistral</option>
+                <option value="cohere">Cohere</option>
+              </select>
+              <input type="text" class="input" id="tab-byok-model" placeholder="model id (e.g. llama-3.1-8b-instant)"/>
+            </div>
+            <div class="field-group">
+              <input type="text" class="input" id="tab-byok-base-url" placeholder="Base URL (e.g. https://api.groq.com/openai/v1)"/>
+            </div>
+            <div class="field-group">
+              <input type="password" class="input" id="tab-byok-key" placeholder="Your API key (tab memory only)"/>
+            </div>
+            <div class="inline-row">
+              <button type="button" class="btn primary sm" id="tab-byok-save-btn" style="flex:1;">Use for This Tab</button>
+              <button type="button" class="btn danger sm" id="tab-byok-clear-btn">Clear</button>
+            </div>
+            <div id="tab-byok-status" class="field-label" style="margin-top:6px;"></div>
+          </div>
+        </details>
       </div>
 
       <div id="set-panel-bots" style="display:none;">
@@ -549,6 +581,6 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.7/marked.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
-<script src="/static/App.js?v=24"></script>
+<script src="/static/App.js?v=26"></script>
 </body>
 </html>

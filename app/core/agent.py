@@ -25,7 +25,8 @@ from app.core.memory_manager import (
     should_embed_chat_turn,
 )
 from app.core.modules import is_module_enabled
-from app.core.project_map import build_project_map
+from app.core.project_map import build_project_map, invalidate_project_map
+from app.core.sandbox import get_sandbox_workspace, get_user_pdfs_dir, get_user_uploads_dir
 from app.core.storage import SQLiteStore
 from app.core.understanding import (
     plan_turn,
@@ -40,7 +41,7 @@ from app.utils.image_intent import extract_image_prompt
 from app.core.providers.manager import ProviderManager
 from app.core.providers.model_router import AUTO_MODEL_ID, ModelRouter, estimate_tokens
 from app.core.providers.base import ProviderError, CONTEXT_LENGTH_EXCEEDED, sanitize_error
-from app.core.security import is_valid_session_id, resolve_within
+from app.core.security import is_sandbox_mode, is_valid_session_id, resolve_within
 from app.personalities.registry import PersonalityRegistry
 
 logger = get_logger("agent")
@@ -198,10 +199,27 @@ class LocalDoremonMaster:
         return f"[PERSONALITY] Switched to '{personality.name}'"
 
     def get_work_dir(self, user_id: str) -> str:
+        if is_sandbox_mode():
+            ws = get_sandbox_workspace(user_id)
+            self._get_user_state(user_id)["work_dir"] = ws
+            return ws
         return self._get_user_state(user_id).get("work_dir", "")
 
     def set_work_dir(self, user_id: str, path: str) -> str:
         state = self._get_user_state(user_id)
+        if is_sandbox_mode():
+            ws = get_sandbox_workspace(user_id)
+            if path:
+                try:
+                    resolved = resolve_within(ws, path)
+                    if not os.path.isdir(resolved):
+                        return f"[ERROR] Directory does not exist inside your sandbox: {path}"
+                    state["work_dir"] = resolved
+                    return f"[SUCCESS] Sandbox workspace set to '{os.path.basename(resolved) or 'root'}'"
+                except ValueError:
+                    return "[ERROR] Web sandbox restricts workspace to your isolated folder."
+            state["work_dir"] = ws
+            return "[SUCCESS] Sandbox workspace active."
         if path and not os.path.isdir(path):
             return f"[ERROR] Directory does not exist: {path}"
         state["work_dir"] = path
@@ -528,6 +546,7 @@ class LocalDoremonMaster:
         needed_tokens: int = 512,
         requires_vision: bool = False,
         requires_tools: bool = False,
+        task_type: str = "chat",
         exclude: set[str] | None = None,
     ) -> tuple[str | None, dict | None]:
         router = getattr(self, "model_router", None)
@@ -542,6 +561,7 @@ class LocalDoremonMaster:
             needed_tokens=needed_tokens,
             requires_vision=requires_vision,
             requires_tools=requires_tools,
+            task_type=task_type,
             provider_manager=self.provider_manager,
             exclude=exclude,
         )
@@ -714,10 +734,14 @@ class LocalDoremonMaster:
             title = str(tool_args.get("title", "")).strip()
             content = str(tool_args.get("content", "")).strip()
             filename_arg = tool_args.get("filename")
-            msg, out_name = self.create_pdf(title, content, filename_arg)
+            pdf_dir = get_user_pdfs_dir(user_id)
+            msg, out_name = self.create_pdf(title, content, filename_arg, output_dir=pdf_dir)
             extra = {"type": "pdf", "filename": out_name, "title": title, "url": f"/pdfs/{out_name}"} if out_name else None
             return msg, extra
-        return personality.execute_tool(tool_name, tool_args, work_dir), None
+        res = personality.execute_tool(tool_name, tool_args, work_dir)
+        if tool_name in ("write_file", "patch_file", "undo_file_edit") and work_dir:
+            invalidate_project_map(work_dir)
+        return res, None
 
     def _handle_tool_calls(self, response: str, state: dict, user_id: str, sid: str):
         """Post-process response for tool calls, execute them, and return follow-up context."""
@@ -881,13 +905,14 @@ class LocalDoremonMaster:
         user_msg: str,
         attachments: str | None,
         provider,
+        user_id: str | None = None,
     ) -> tuple[str, list[dict], list[str]]:
         """Build grounded context for PDF, text/code, and image attachments."""
         relevant_atts = self._get_relevant_attachments(state, sid, user_msg, attachments)
         if not relevant_atts:
             return "", [], []
 
-        uploads_dir = os.path.join(BASE_DIR, "uploads")
+        uploads_dir = get_user_uploads_dir(user_id) if (user_id and is_sandbox_mode()) else os.path.join(BASE_DIR, "uploads")
         per_doc_budget = max(2000, MAX_DOC_CONTEXT_CHARS // max(1, len(relevant_atts)))
         sections: list[str] = []
         media: list[dict] = []
@@ -995,7 +1020,14 @@ class LocalDoremonMaster:
 
         return "\n\n---\n\n".join(sections), media, unreadable
 
-    def chat_stream(self, user_id: str, user_msg: str, session_id: str = None, attachments: str = None):
+    def chat_stream(
+        self,
+        user_id: str,
+        user_msg: str,
+        session_id: str = None,
+        attachments: str = None,
+        user_provider_override: dict | None = None,
+    ):
         user_msg = user_msg.strip()
         if not user_msg and not attachments:
             return
@@ -1028,38 +1060,83 @@ class LocalDoremonMaster:
                 return
 
         personality = self.get_active_personality(user_id)
-        work_dir = state.get("work_dir", "")
+        work_dir = self.get_work_dir(user_id)
+        if is_sandbox_mode():
+            state["work_dir"] = work_dir
+
+        session_atts = state.get("sessions", {}).get(sid, {}).get("attachments", [])
+        has_pdf_att = bool(
+            any(
+                str(a.get("filename", "")).lower().endswith(".pdf") or a.get("type") == "pdf"
+                for a in session_atts
+            )
+            or (attachments and ".pdf" in attachments.lower())
+        )
+        has_img_att = bool(
+            any(
+                os.path.splitext(str(a.get("filename", "")))[1].lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+                or a.get("type") == "image"
+                for a in session_atts
+            )
+        )
+        if getattr(personality, "id", "") == "coding_agent":
+            task_type = "coding"
+        elif has_img_att:
+            task_type = "vision"
+        elif has_pdf_att:
+            task_type = "pdf"
+        else:
+            task_type = "chat"
 
         est_needed = estimate_tokens(raw_user_msg or user_msg) + 512
-        requires_tools = getattr(personality, "id", "") == "coding_agent"
+        requires_tools = task_type == "coding"
         attempted_models: set[str] = set()
+        using_byok = bool(user_provider_override and user_provider_override.get("api_key"))
         active_model = model
-        routed_from_auto = (model == AUTO_MODEL_ID)
+        routed_from_auto = (model == AUTO_MODEL_ID) and not using_byok
 
-        if routed_from_auto:
-            picked_id, picked_info = self._select_model_for_turn(
-                AUTO_MODEL_ID,
-                needed_tokens=est_needed,
-                requires_tools=requires_tools,
-            )
-            if not picked_id:
-                yield json.dumps({"token": "[ERROR] No available models found. Add a cloud provider or start Ollama."})
+        if using_byok:
+            try:
+                provider = self.provider_manager.build_ephemeral_provider(
+                    provider_type=user_provider_override.get("provider_type", "openai_compatible"),
+                    model_id=user_provider_override.get("model", ""),
+                    api_key=user_provider_override["api_key"],
+                    base_url=user_provider_override.get("base_url"),
+                )
+                active_model = f"byok:{provider.model_id}"
+                yield json.dumps({
+                    "type": "model_status",
+                    "model": active_model,
+                    "reason": "personal key (session only)",
+                })
+            except Exception as e:
+                yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
                 return
-            active_model = picked_id
-            yield json.dumps({
-                "type": "model_status",
-                "model": active_model,
-                "reason": f"auto ({picked_info['status']['remaining_tokens']} tokens left)" if picked_info else "auto",
-            })
+        else:
+            if routed_from_auto:
+                picked_id, picked_info = self._select_model_for_turn(
+                    AUTO_MODEL_ID,
+                    needed_tokens=est_needed,
+                    requires_tools=requires_tools,
+                    task_type=task_type,
+                )
+                if not picked_id:
+                    yield json.dumps({"token": "[ERROR] No available models found. Add a cloud provider or start Ollama."})
+                    return
+                active_model = picked_id
+                yield json.dumps({
+                    "type": "model_status",
+                    "model": active_model,
+                    "reason": f"auto ({task_type}, {picked_info['status']['remaining_tokens']} tokens left)" if picked_info else f"auto ({task_type})",
+                })
 
-        try:
-            provider = self.provider_manager.get_provider(active_model)
-        except Exception as e:
-            yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
-            return
+            try:
+                provider = self.provider_manager.get_provider(active_model)
+            except Exception as e:
+                yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
+                return
 
         # Unified deterministic TurnPlan (intent, entities, context budgets)
-        session_atts = state.get("sessions", {}).get(sid, {}).get("attachments", [])
         turn_plan = plan_turn(
             raw_user_msg or user_msg,
             has_attachments=bool(attachments),
@@ -1070,7 +1147,7 @@ class LocalDoremonMaster:
 
         # Tier 1-4 attachment context resolution (PDFs, text/code, images)
         doc_context, media_items, unreadable_pdfs = self._build_pdf_context(
-            state, sid, raw_user_msg or user_msg, attachments, provider
+            state, sid, raw_user_msg or user_msg, attachments, provider, user_id=user_id
         )
 
         if unreadable_pdfs and not doc_context and not media_items:
@@ -1196,7 +1273,7 @@ class LocalDoremonMaster:
                                 emitted_visible = True
                                 yield json.dumps({"token": chunk})
                         latency_ms = (time.monotonic() - t0) * 1000.0
-                        if router is not None and not was_cancelled:
+                        if router is not None and not was_cancelled and not using_byok:
                             hdrs = getattr(provider, "last_rate_limit_headers", None)
                             if hdrs:
                                 router.record_rate_limit_headers(active_model, hdrs)
@@ -1211,6 +1288,8 @@ class LocalDoremonMaster:
                     except ProviderError as err:
                         if err.code == CONTEXT_LENGTH_EXCEEDED:
                             raise
+                        if using_byok:
+                            raise
                         if router is not None:
                             router.record_failure(active_model, err.code, str(err))
                         attempted_models.add(active_model)
@@ -1223,6 +1302,7 @@ class LocalDoremonMaster:
                             needed_tokens=prompt_token_est + 256,
                             requires_vision=requires_vision,
                             requires_tools=requires_tools,
+                            task_type=task_type,
                             exclude=attempted_models,
                         )
                         if not fallback_id:
@@ -1345,9 +1425,9 @@ class LocalDoremonMaster:
     def draw(self, prompt: str, seed=None):
         return self.img_service.draw(prompt, seed)
 
-    def create_pdf(self, title: str, content: str, filename: str | None = None):
+    def create_pdf(self, title: str, content: str, filename: str | None = None, output_dir: str | None = None):
         from app.services.pdf_gen_service import generate_pdf
-        return generate_pdf(title, content, filename=filename)
+        return generate_pdf(title, content, filename=filename, output_dir=output_dir)
 
     def _shutdown(self):
         if self._img_service is not None:

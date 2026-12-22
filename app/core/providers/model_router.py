@@ -129,6 +129,7 @@ class ModelRouter:
                 "tokens_used_day": used_day,
                 "success_count": int(row["success_count"]),
                 "error_count": int(row["error_count"]),
+                "error_streak": 0,
                 "last_latency_ms": float(row["last_latency_ms"]),
                 "cooldown_until": float(row["cooldown_until"]),
                 "last_error_code": row["last_error_code"],
@@ -152,6 +153,7 @@ class ModelRouter:
                 "tokens_used_day": 0,
                 "success_count": 0,
                 "error_count": 0,
+                "error_streak": 0,
                 "last_latency_ms": 0.0,
                 "cooldown_until": 0.0,
                 "last_error_code": None,
@@ -280,7 +282,11 @@ class ModelRouter:
             entry = self._ensure_entry(model_id)
             entry["success_count"] += 1
             entry["tokens_used_day"] += total
-            entry["last_latency_ms"] = round(float(latency_ms), 1)
+            # Smooth latency estimate (EMA) so one spike doesn't distort rankings
+            if latency_ms > 0:
+                prev_lat = entry["last_latency_ms"]
+                entry["last_latency_ms"] = round((prev_lat * 0.6 + float(latency_ms) * 0.4) if prev_lat > 0 else float(latency_ms), 1)
+            entry["error_streak"] = 0
             entry["cooldown_until"] = 0.0
             entry["last_error_code"] = None
             entry["last_error_msg"] = None
@@ -294,9 +300,13 @@ class ModelRouter:
             now = self._now()
             entry = self._ensure_entry(model_id)
             entry["error_count"] += 1
+            streak = int(entry.get("error_streak", 0)) + 1
+            entry["error_streak"] = streak
             entry["last_error_code"] = error_code
             entry["last_error_msg"] = (error_msg or "")[:240]
-            wait = parse_retry_after_seconds(error_msg, error_code)
+            base_wait = parse_retry_after_seconds(error_msg, error_code)
+            # Exponential backoff on repeated consecutive failures (capped at 30m)
+            wait = min(1800.0, base_wait * (2 ** min(streak - 1, 4)))
             entry["cooldown_until"] = max(entry["cooldown_until"], now + wait)
             if error_code == RATE_LIMIT and entry.get("header_remaining_tokens") is not None:
                 entry["header_remaining_tokens"] = 0
@@ -309,6 +319,7 @@ class ModelRouter:
             for mid in targets:
                 if mid in self._state:
                     self._state[mid]["cooldown_until"] = 0.0
+                    self._state[mid]["error_streak"] = 0
                     self._state[mid]["last_error_code"] = None
                     self._state[mid]["last_error_msg"] = None
                     self._persist(mid)
@@ -377,13 +388,17 @@ class ModelRouter:
         needed_tokens: int = 512,
         requires_vision: bool = False,
         requires_tools: bool = False,
+        task_type: str = "chat",
         provider_manager=None,
         exclude: set[str] | None = None,
     ) -> list[dict]:
-        """Rank candidate models by availability, remaining tokens, and task fit."""
+        """Rank candidate models by availability, remaining tokens, latency, reliability, and task fit."""
         excluded = exclude or set()
         scored = []
         fallback_tight = []
+        task = (task_type or "chat").strip().lower()
+        need_tools = requires_tools or task == "coding"
+        need_vis = requires_vision or task == "vision"
 
         for mid in candidates:
             if not mid or mid == AUTO_MODEL_ID or mid in excluded:
@@ -394,32 +409,52 @@ class ModelRouter:
 
             supports_vision = False
             supports_tools = False
+            supports_pdf = False
             if provider_manager is not None:
                 try:
                     p = provider_manager.get_provider(mid)
-                    supports_vision = bool(getattr(p, "supports_vision", False) or getattr(p, "supports_native_pdf", False))
+                    supports_pdf = bool(getattr(p, "supports_native_pdf", False))
+                    supports_vision = bool(getattr(p, "supports_vision", False) or supports_pdf)
                     supports_tools = bool(getattr(p, "supports_native_tools", False))
                 except Exception:
                     continue
 
-            if requires_vision and not supports_vision:
+            if need_vis and not supports_vision:
                 continue
 
             # Token availability score (0.0 -> 1.0)
             rem = status["remaining_tokens"]
             lim = max(1, status["limit_tokens"])
             if status["source"] == "unlimited":
-                token_score = 0.85  # Local models stay strong, slightly below abundant fast cloud when needed
+                token_score = 0.85
             else:
                 token_score = min(1.0, rem / lim)
 
+            # Latency score: 1.0 at <=500ms, smoothly down to 0.2 at >=8000ms (0.7 neutral if unmeasured)
+            lat = float(status.get("last_latency_ms") or 0.0)
+            if lat <= 0:
+                latency_score = 0.70
+            elif lat <= 500:
+                latency_score = 1.0
+            else:
+                latency_score = max(0.20, 1.0 - (lat - 500.0) / 9375.0)
+
             total_calls = status["success_count"] + status["error_count"]
             reliability = (status["success_count"] + 1) / (total_calls + 2)
-            tool_bonus = 0.15 if (requires_tools and supports_tools) else 0.0
+            tool_bonus = 0.14 if (need_tools and supports_tools) else 0.0
+            coding_name_bonus = 0.08 if (task == "coding" and any(k in mid.lower() for k in ("coder", "code", "sonnet", "gpt-4", "llama-3.3", "qwen2.5"))) else 0.0
+            pdf_bonus = 0.12 if (task == "pdf" and supports_pdf) else 0.0
             header_bonus = 0.05 if status["source"] == "header" else 0.0
 
-            # Prioritize remaining token availability heavily
-            score = (token_score * 0.65) + (reliability * 0.25) + tool_bonus + header_bonus
+            score = (
+                (token_score * 0.50)
+                + (latency_score * 0.20)
+                + (reliability * 0.20)
+                + tool_bonus
+                + coding_name_bonus
+                + pdf_bonus
+                + header_bonus
+            )
 
             item = {
                 "model_id": mid,
@@ -427,6 +462,7 @@ class ModelRouter:
                 "status": status,
                 "supports_vision": supports_vision,
                 "supports_tools": supports_tools,
+                "supports_pdf": supports_pdf,
             }
             if status["source"] != "unlimited" and rem < needed_tokens:
                 fallback_tight.append(item)
@@ -443,6 +479,7 @@ class ModelRouter:
         needed_tokens: int = 512,
         requires_vision: bool = False,
         requires_tools: bool = False,
+        task_type: str = "chat",
         provider_manager=None,
         exclude: set[str] | None = None,
     ) -> dict | None:
@@ -451,6 +488,7 @@ class ModelRouter:
             needed_tokens=needed_tokens,
             requires_vision=requires_vision,
             requires_tools=requires_tools,
+            task_type=task_type,
             provider_manager=provider_manager,
             exclude=exclude,
         )

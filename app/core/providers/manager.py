@@ -42,6 +42,36 @@ class ProviderManager:
         prefix, raw_id = self._parse_id(model_id)
         return prefix or key_store.get_provider_for_model(raw_id)
 
+    def build_ephemeral_provider(
+        self,
+        provider_type: str,
+        model_id: str,
+        api_key: str,
+        base_url: str = None,
+    ) -> LLMProvider:
+        """Instantiate a provider purely in memory for a single request (never persisted)."""
+        ptype = (provider_type or "openai_compatible").strip().lower()
+        key = (api_key or "").strip()
+        if not key:
+            raise ValueError("API key is required for ephemeral provider")
+        cls = PROVIDER_CLASSES.get(ptype)
+        if not cls:
+            raise ValueError(f"Unsupported provider type '{ptype}'")
+        if ptype == "openai_compatible" and not (base_url and base_url.strip()):
+            raise ValueError("Base URL is required for openai_compatible providers")
+        raw_model = (model_id or "").strip()
+        if not raw_model:
+            defaults = {
+                "openai": "gpt-4o-mini",
+                "anthropic": "claude-3-5-sonnet-20241022",
+                "gemini": "gemini-2.5-flash",
+                "mistral": "mistral-small-latest",
+                "cohere": "command-r",
+                "openai_compatible": "llama-3.1-8b-instant",
+            }
+            raw_model = defaults.get(ptype, "gpt-4o-mini")
+        return cls(raw_model, api_key=key, base_url=base_url.strip() if base_url else None)
+
     def list_cloud_models(self) -> list[dict]:
         return key_store.list_cloud_models()
 

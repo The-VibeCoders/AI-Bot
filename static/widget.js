@@ -31,16 +31,25 @@
     style.textContent = `
       * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
       .dw-bubble {
-        position: fixed; right: 20px; bottom: 20px; width: 56px; height: 56px;
-        border-radius: 50%; border: none; cursor: pointer; color: #fff;
+        position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom));
+        width: 56px; height: 56px; border-radius: 50%; border: none; cursor: pointer; color: #fff;
         background: ${color}; box-shadow: 0 8px 24px rgba(0,0,0,0.3);
         font-size: 24px; z-index: 2147483000; display: flex; align-items: center; justify-content: center;
       }
       .dw-panel {
-        position: fixed; right: 20px; bottom: 88px; width: 350px; max-width: calc(100vw - 32px);
-        height: 480px; max-height: calc(100vh - 120px); background: #14141d; color: #f3f4f6;
+        position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: calc(max(16px, env(safe-area-inset-bottom)) + 68px);
+        width: 360px; max-width: calc(100vw - 24px);
+        height: 500px; max-height: calc(100dvh - 110px); background: #14141d; color: #f3f4f6;
         border: 1px solid #2d2d40; border-radius: 16px; display: none; flex-direction: column;
         overflow: hidden; box-shadow: 0 18px 48px rgba(0,0,0,0.5); z-index: 2147483000;
+      }
+      @media (max-width: 480px) {
+        .dw-panel {
+          right: 0; left: 0; bottom: 0; width: 100vw; max-width: 100vw;
+          height: 85dvh; max-height: 100dvh; border-radius: 16px 16px 0 0;
+          padding-bottom: env(safe-area-inset-bottom);
+        }
+        .dw-input { font-size: 16px; }
       }
       .dw-panel.open { display: flex; }
       .dw-head {

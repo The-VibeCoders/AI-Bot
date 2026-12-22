@@ -1,4 +1,5 @@
 import os
+import threading
 
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build"}
 
@@ -18,15 +19,55 @@ _STACK_MARKERS = {
 _ENTRYPOINT_NAMES = {
     "main.py", "app.py", "server.py", "cli.py", "manage.py",
     "index.js", "server.js", "index.ts", "main.ts", "main.go", "main.rs",
+    "index.html",
 }
+
+_CACHE_LOCK = threading.Lock()
+_MAP_CACHE: dict[str, tuple[tuple[int, int, int], str]] = {}
+
+
+def _dir_signature(base_real: str) -> tuple[int, int, int]:
+    """Fast lightweight signature (file_count, max_mtime_ns, root_mtime_ns) to invalidate cache."""
+    count = 0
+    max_mtime = 0
+    try:
+        root_mtime = os.stat(base_real).st_mtime_ns
+    except OSError:
+        root_mtime = 0
+    for root, dirs, files in os.walk(base_real):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        count += len(files)
+        try:
+            mt = os.stat(root).st_mtime_ns
+            if mt > max_mtime:
+                max_mtime = mt
+        except OSError:
+            pass
+        if count >= 200:
+            break
+    return (count, max_mtime, root_mtime)
+
+
+def invalidate_project_map(work_dir: str | None = None):
+    with _CACHE_LOCK:
+        if work_dir:
+            _MAP_CACHE.pop(os.path.realpath(work_dir), None)
+        else:
+            _MAP_CACHE.clear()
 
 
 def build_project_map(work_dir: str, max_files: int = 80, max_chars: int = 2500) -> str:
-    """Build a compact deterministic map of a workspace (stack, entrypoints, tree)."""
+    """Build a compact deterministic map of a workspace (cached by lightweight mtime signature)."""
     if not work_dir or not os.path.isdir(work_dir):
         return ""
 
     base_real = os.path.realpath(work_dir)
+    sig = _dir_signature(base_real)
+    with _CACHE_LOCK:
+        cached = _MAP_CACHE.get(base_real)
+        if cached and cached[0] == sig:
+            return cached[1]
+
     detected_stack: list[str] = []
     entrypoints: list[str] = []
     has_tests = False
@@ -62,9 +103,12 @@ def build_project_map(work_dir: str, max_files: int = 80, max_chars: int = 2500)
         for rel in rel_files:
             lines.append(f"  - {rel}")
         if truncated:
-            lines.append(f"  ... (additional files omitted; use find_files/grep_search)")
+            lines.append("  ... (additional files omitted; use find_files/grep_search)")
 
     summary = "\n".join(lines)
     if len(summary) > max_chars:
-        return summary[:max_chars] + "\n  ... (truncated)"
+        summary = summary[:max_chars] + "\n  ... (truncated)"
+
+    with _CACHE_LOCK:
+        _MAP_CACHE[base_real] = (sig, summary)
     return summary

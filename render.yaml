@@ -9,11 +9,15 @@ services:
       - key: DOREMON_HOST
         value: "0.0.0.0"
       - key: DOREMON_ENABLED_MODULES
-        value: "chat,rag"
+        value: "chat,rag,pdf_gen,coding_agent"
+      - key: DOREMON_SANDBOX_MODE
+        value: "true"
       - key: DOREMON_AUTH_REQUIRED
         value: "true"
       - key: DOREMON_RATE_LIMIT_RPM
-        value: "60"
+        value: "15"
+      - key: GROQ_MODELS
+        value: "llama-3.1-8b-instant"
       - key: DOREMON_LOG_LEVEL
         value: "INFO"
       - key: DOREMON_LOG_FORMAT

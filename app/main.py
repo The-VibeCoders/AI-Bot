@@ -15,7 +15,17 @@ from app.core.logging_config import get_logger, setup_logging
 from app.core.modules import get_enabled_modules, is_module_enabled, require_module
 from app.core.providers import key_store
 from app.core.providers.base import sanitize_error
-from app.core.security import get_current_user_id, is_valid_session_id, resolve_within, safe_filename
+from app.core.sandbox import (
+    export_sandbox_zip_bytes,
+    get_sandbox_workspace,
+    get_user_pdfs_dir,
+    get_user_uploads_dir,
+    list_sandbox_files,
+    prune_expired_sandboxes,
+    read_sandbox_file,
+    write_sandbox_file,
+)
+from app.core.security import get_current_user_id, is_sandbox_mode, is_valid_session_id, resolve_within, safe_filename
 from app.core.tenancy import RateLimiter, TenancyStore, origin_allowed
 _SUPPORTED_IMAGE_FORMATS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
 
@@ -66,6 +76,12 @@ async def widget_cors_middleware(request: Request, call_next):
 bot = LocalDoremonMaster()
 tenancy = TenancyStore()
 rate_limiter = RateLimiter()
+try:
+    pruned = prune_expired_sandboxes()
+    if pruned:
+        logger.info("Pruned %d expired sandbox directories", pruned)
+except Exception as _prune_err:
+    logger.warning("Sandbox TTL cleanup skipped: %s", _prune_err)
 
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 
@@ -85,10 +101,22 @@ def portal():
     )
 
 
+@app.get("/playground", dependencies=[Depends(require_module("coding_agent"))])
+def playground():
+    return FileResponse(
+        os.path.join(BASE_DIR, "static", "playground.html"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/ready")
 def ready():
     """Fast container readiness probe (skips external Ollama/network checks)."""
-    return {"status": "ready", "enabled_modules": sorted(get_enabled_modules())}
+    return {
+        "status": "ready",
+        "enabled_modules": sorted(get_enabled_modules()),
+        "sandbox_mode": is_sandbox_mode(),
+    }
 
 
 @app.get("/health")
@@ -117,6 +145,7 @@ def health():
     return {
         "status": "ok",
         "enabled_modules": enabled,
+        "sandbox_mode": is_sandbox_mode(),
         "chromadb_records": chromadb_records,
         "ollama_reachable": ollama_ok,
         "cuda_available": cuda_available,
@@ -141,14 +170,47 @@ class ProviderAddRequest(BaseModel):
     base_url: str | None = None
 
 
+def _extract_user_provider_override(request: Request) -> dict | None:
+    """Read optional browser-only BYOK headers for a single request (never persisted)."""
+    api_key = (request.headers.get("X-User-API-Key") or "").strip()
+    if not api_key:
+        return None
+    provider_type = (request.headers.get("X-User-Provider") or "openai_compatible").strip().lower()
+    base_url = (request.headers.get("X-User-Base-URL") or "").strip() or None
+    model = (request.headers.get("X-User-Model") or "").strip()
+    return {
+        "api_key": api_key,
+        "provider_type": provider_type,
+        "base_url": base_url,
+        "model": model,
+    }
+
+
 @app.get("/chat")
-def chat(message: str = Query(...), session_id: str = Query(None), attachments: str = Query(None)):
+def chat(
+    request: Request,
+    message: str = Query(...),
+    session_id: str = Query(None),
+    attachments: str = Query(None),
+    user_id: str = Depends(get_current_user_id),
+):
+    from app.core.config import RATE_LIMIT_RPM
+    client_ip = request.client.host if request.client else "local"
+    allowed, retry_after = rate_limiter.allow(f"chat_ip:{client_ip}", rpm=RATE_LIMIT_RPM)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Rate limit exceeded. Retry in {retry_after}s.")
     if session_id in ("null", "undefined", ""):
         session_id = None
+    user_override = _extract_user_provider_override(request)
     def event_stream():
         try:
-            # Pass attachments to chat_stream
-            for event in bot.chat_stream(user_id=LOCAL_USER, user_msg=message, session_id=session_id, attachments=attachments):
+            for event in bot.chat_stream(
+                user_id=user_id,
+                user_msg=message,
+                session_id=session_id,
+                attachments=attachments,
+                user_provider_override=user_override,
+            ):
                 yield f"data: {event}\n\n"
         finally:
             yield "data: [DONE]\n\n"
@@ -162,7 +224,7 @@ def cancel_stream(session_id: str = Query(...)):
     return {"message": "Stream cancelled"}
 
 @app.get("/models")
-def list_models():
+def list_models(user_id: str = Depends(get_current_user_id)):
     raw = bot.get_available_models()
     cloud = []
     local = []
@@ -176,7 +238,7 @@ def list_models():
     status_map = {s["model_id"]: s for s in statuses}
     return {
         "models": raw,
-        "active": bot.get_current_model(LOCAL_USER),
+        "active": bot.get_current_model(user_id),
         "cloud": cloud,
         "local": local,
         "router_status": status_map,
@@ -190,7 +252,7 @@ class ModelBudgetRequest(BaseModel):
 
 
 @app.get("/models/status")
-def models_status(force_refresh: bool = Query(False)):
+def models_status(force_refresh: bool = Query(False), user_id: str = Depends(get_current_user_id)):
     statuses = bot.get_model_statuses(force_refresh=force_refresh)
     available = [s["model_id"] for s in statuses]
     recommended = bot.model_router.select_best(
@@ -198,35 +260,53 @@ def models_status(force_refresh: bool = Query(False)):
         needed_tokens=512,
         provider_manager=bot.provider_manager,
     ) if available else None
+    recommended_by_task = {}
+    if available:
+        for task in ("chat", "coding", "pdf", "vision"):
+            pick = bot.model_router.select_best(
+                candidates=available,
+                needed_tokens=512,
+                task_type=task,
+                provider_manager=bot.provider_manager,
+            )
+            recommended_by_task[task] = pick["model_id"] if pick else None
     return {
-        "active": bot.get_current_model(LOCAL_USER),
+        "active": bot.get_current_model(user_id),
         "recommended": recommended["model_id"] if recommended else None,
+        "recommended_by_task": recommended_by_task,
         "models": statuses,
     }
 
 
 @app.post("/models/reset-cooldown")
-def reset_model_cooldown(model_id: str = Query(None)):
+def reset_model_cooldown(request: Request, model_id: str = Query(None)):
+    _resolve_admin_context(request)
     bot.model_router.reset_cooldown(model_id or None)
     return {"message": f"Cooldown reset for {model_id or 'all models'}."}
 
 
 @app.post("/models/budget")
-def set_model_budget(req: ModelBudgetRequest):
+def set_model_budget(req: ModelBudgetRequest, request: Request):
+    _resolve_admin_context(request)
     if not req.model_id.strip():
         raise HTTPException(status_code=400, detail="model_id is required")
     bot.model_router.set_model_budget(req.model_id.strip(), req.tpm_limit, req.daily_limit)
     return {"status": bot.model_router.get_model_status(req.model_id.strip())}
 
 @app.post("/models/switch")
-def switch_model(model: str = Query(...), session_id: str = Query(None)):
+def switch_model(
+    model: str = Query(...),
+    session_id: str = Query(None),
+    user_id: str = Depends(get_current_user_id),
+):
     if session_id in ("null", "undefined", ""):
         session_id = None
-    msg = bot.switch_model(user_id=LOCAL_USER, model_name=model, session_id=session_id)
-    return {"message": msg, "active": bot.get_current_model(LOCAL_USER)}
+    msg = bot.switch_model(user_id=user_id, model_name=model, session_id=session_id)
+    return {"message": msg, "active": bot.get_current_model(user_id)}
 
 @app.post("/models/add")
-def add_model(req: ModelAddRequest):
+def add_model(req: ModelAddRequest, request: Request):
+    _resolve_admin_context(request)
     if req.provider == "ollama":
         try:
             import ollama
@@ -246,7 +326,8 @@ def add_model(req: ModelAddRequest):
         return {"message": f"Added {req.provider}:{req.model_id}"}
 
 @app.post("/models/remove")
-def remove_model(req: RemoveModelRequest):
+def remove_model(req: RemoveModelRequest, request: Request):
+    _resolve_admin_context(request)
     ok = bot.provider_manager.remove_model(req.model_id)
     if ok:
         bot.invalidate_model_cache()
@@ -258,7 +339,8 @@ def list_providers():
     return {"providers": bot.provider_manager.list_providers()}
 
 @app.post("/providers/add")
-def add_provider(req: ProviderAddRequest):
+def add_provider(req: ProviderAddRequest, request: Request):
+    _resolve_admin_context(request)
     name = req.name.strip().lower()
     if not name:
         raise HTTPException(status_code=400, detail="Provider name required")
@@ -287,7 +369,8 @@ def add_provider(req: ProviderAddRequest):
     return resp
 
 @app.post("/providers/remove")
-def remove_provider(name: str = Query(...)):
+def remove_provider(request: Request, name: str = Query(...)):
+    _resolve_admin_context(request)
     name = name.strip().lower()
     if name == "ollama":
         raise HTTPException(status_code=400, detail="Cannot remove built-in local provider 'ollama'")
@@ -299,8 +382,9 @@ def remove_provider(name: str = Query(...)):
 
 
 @app.post("/models/pull")
-def pull_ollama_model(model_id: str = Query(...)):
+def pull_ollama_model(request: Request, model_id: str = Query(...)):
     """Pull an Ollama model (local or cloud) in the background."""
+    _resolve_admin_context(request)
     def pull_model():
         try:
             import ollama
@@ -334,7 +418,11 @@ def _validate_image_filepath(filepath: str) -> str:
 
 
 @app.post("/upload")
-async def upload_file(file: UploadFile = File(...), session_id: str = Query(None)):
+async def upload_file(
+    file: UploadFile = File(...),
+    session_id: str = Query(None),
+    user_id: str = Depends(get_current_user_id),
+):
     if session_id in ("null", "undefined", ""):
         session_id = None
 
@@ -347,22 +435,22 @@ async def upload_file(file: UploadFile = File(...), session_id: str = Query(None
     if ext not in SUPPORTED_UPLOAD_EXTS:
         return {"success": False, "message": f"Unsupported file type '{ext}'. Supported: {', '.join(sorted(SUPPORTED_UPLOAD_EXTS))}", "attachment": None}
 
-    os.makedirs(UPLOADS_DIR, exist_ok=True)
+    user_uploads_dir = get_user_uploads_dir(user_id)
     filename = f"{uuid.uuid4().hex[:8]}_{original_name}"
     try:
-        upload_path = resolve_within(UPLOADS_DIR, os.path.join(UPLOADS_DIR, filename))
+        upload_path = resolve_within(user_uploads_dir, os.path.join(user_uploads_dir, filename))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid upload path")
 
     with open(upload_path, "wb") as fh:
         shutil.copyfileobj(file.file, fh)
 
-    sid = session_id or bot.get_active_session(LOCAL_USER)
+    sid = session_id or bot.get_active_session(user_id)
     msg = ""
-    attachment = bot.add_attachment(LOCAL_USER, filename, session_id=sid, display_name=original_name)
+    attachment = bot.add_attachment(user_id, filename, session_id=sid, display_name=original_name)
 
     if ext == ".pdf":
-        ingest_info = bot.read_legal_pdf_detailed(upload_path, user_id=LOCAL_USER, session_id=sid)
+        ingest_info = bot.read_legal_pdf_detailed(upload_path, user_id=user_id, session_id=sid)
         msg = ingest_info["message"]
         pdf_info = pdf_preview.get_pdf_info(upload_path)
         pdf_info["pdf_status"] = ingest_info["status"]
@@ -376,7 +464,7 @@ async def upload_file(file: UploadFile = File(...), session_id: str = Query(None
         try:
             with open(upload_path, "r", encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
-            stored = bot.db.remember("system_document", f"File: {original_name}\n\n{content[:5000]}", user_id=LOCAL_USER, session_id=sid)
+            stored = bot.db.remember("system_document", f"File: {original_name}\n\n{content[:5000]}", user_id=user_id, session_id=sid)
             suffix = " (vectorized)" if stored else " (cached for direct reading)"
             msg = f"📄 Read '{original_name}' ({len(content)} bytes){suffix}"
         except Exception as e:
@@ -392,12 +480,13 @@ async def upload_file(file: UploadFile = File(...), session_id: str = Query(None
     return {"success": not msg.startswith("[ERROR]"), "message": msg, "attachment": attachment}
 
 @app.get("/uploads/{filename}")
-def get_upload(filename: str):
+def get_upload(filename: str, user_id: str = Depends(get_current_user_id)):
+    user_uploads_dir = get_user_uploads_dir(user_id)
     try:
         clean = safe_filename(filename)
         if clean != filename:
             raise ValueError("Invalid filename")
-        filepath = resolve_within(UPLOADS_DIR, os.path.join(UPLOADS_DIR, clean))
+        filepath = resolve_within(user_uploads_dir, os.path.join(user_uploads_dir, clean))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid filename")
     if os.path.isfile(filepath):
@@ -546,7 +635,8 @@ class PdfGenerateRequest(BaseModel):
 
 @app.post("/pdf/generate", dependencies=[Depends(require_module("pdf_gen"))])
 def generate_pdf_route(req: PdfGenerateRequest, user_id: str = Depends(get_current_user_id)):
-    msg, filename = bot.create_pdf(req.title, req.content, req.filename)
+    pdf_dir = get_user_pdfs_dir(user_id)
+    msg, filename = bot.create_pdf(req.title, req.content, req.filename, output_dir=pdf_dir)
     return {
         "success": bool(filename),
         "message": msg,
@@ -556,13 +646,14 @@ def generate_pdf_route(req: PdfGenerateRequest, user_id: str = Depends(get_curre
 
 
 @app.get("/pdfs", dependencies=[Depends(require_module("pdf_gen"))])
-def list_generated_pdfs():
+def list_generated_pdfs(user_id: str = Depends(get_current_user_id)):
+    pdf_dir = get_user_pdfs_dir(user_id)
     items = []
-    if os.path.isdir(PDFS_DIR):
-        for fname in os.listdir(PDFS_DIR):
+    if os.path.isdir(pdf_dir):
+        for fname in os.listdir(pdf_dir):
             if not fname.lower().endswith(".pdf"):
                 continue
-            fp = os.path.join(PDFS_DIR, fname)
+            fp = os.path.join(pdf_dir, fname)
             if os.path.isfile(fp):
                 st = os.stat(fp)
                 items.append({
@@ -576,12 +667,13 @@ def list_generated_pdfs():
 
 
 @app.get("/pdfs/{filename}", dependencies=[Depends(require_module("pdf_gen"))])
-def get_generated_pdf(filename: str):
+def get_generated_pdf(filename: str, user_id: str = Depends(get_current_user_id)):
+    pdf_dir = get_user_pdfs_dir(user_id)
     try:
         clean = safe_filename(filename)
         if clean != filename or not clean.lower().endswith(".pdf"):
             raise ValueError("Invalid PDF filename")
-        filepath = resolve_within(PDFS_DIR, os.path.join(PDFS_DIR, clean))
+        filepath = resolve_within(pdf_dir, os.path.join(pdf_dir, clean))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid PDF filename")
     if os.path.isfile(filepath):
@@ -595,7 +687,8 @@ def memory_stats(user_id: str = Depends(get_current_user_id)):
     return {"total_records": count}
 
 @app.delete("/memory/wipe", dependencies=[Depends(require_module("rag"))])
-def wipe_memory(user_id: str = Depends(get_current_user_id)):
+def wipe_memory(request: Request, user_id: str = Depends(get_current_user_id)):
+    _resolve_admin_context(request)
     bot.db.clear(user_id=user_id)
     return {"message": "Memory wiped for your account."}
 
@@ -720,46 +813,46 @@ def list_personalities():
     ]}
 
 @app.post("/personalities/switch")
-def switch_personality(personality_id: str = Query(...)):
-    msg = bot.set_personality(LOCAL_USER, personality_id)
+def switch_personality(personality_id: str = Query(...), user_id: str = Depends(get_current_user_id)):
+    msg = bot.set_personality(user_id, personality_id)
     return {"message": msg}
 
 @app.get("/work-dir", dependencies=[Depends(require_module("coding_agent"))])
-def get_work_dir():
-    return {"work_dir": bot.get_work_dir(LOCAL_USER)}
+def get_work_dir(user_id: str = Depends(get_current_user_id)):
+    return {"work_dir": bot.get_work_dir(user_id), "sandbox_mode": is_sandbox_mode()}
 
 @app.post("/work-dir/set", dependencies=[Depends(require_module("coding_agent"))])
-def set_work_dir(req: SetWorkDirRequest):
-    msg = bot.set_work_dir(LOCAL_USER, req.path)
+def set_work_dir(req: SetWorkDirRequest, user_id: str = Depends(get_current_user_id)):
+    msg = bot.set_work_dir(user_id, req.path)
     return {"message": msg}
 
 @app.post("/git/undo", dependencies=[Depends(require_module("coding_agent"))])
-def git_undo():
-    msg = bot.git_undo(LOCAL_USER)
+def git_undo(user_id: str = Depends(get_current_user_id)):
+    msg = bot.git_undo(user_id)
     return {"message": msg}
 
 @app.post("/git/redo", dependencies=[Depends(require_module("coding_agent"))])
-def git_redo():
-    msg = bot.git_redo(LOCAL_USER)
+def git_redo(user_id: str = Depends(get_current_user_id)):
+    msg = bot.git_redo(user_id)
     return {"message": msg}
 
 @app.get("/projects", dependencies=[Depends(require_module("coding_agent"))])
-def get_projects():
-    projects = bot.get_recent_projects(LOCAL_USER)
+def get_projects(user_id: str = Depends(get_current_user_id)):
+    projects = bot.get_recent_projects(user_id)
     return {"projects": projects}
 
 @app.post("/projects/switch", dependencies=[Depends(require_module("coding_agent"))])
-def switch_project(req: SwitchProjectRequest):
-    projects = bot.get_recent_projects(LOCAL_USER)
+def switch_project(req: SwitchProjectRequest, user_id: str = Depends(get_current_user_id)):
+    projects = bot.get_recent_projects(user_id)
     target = next((p for p in projects if p.get("id") == req.project_id), None)
     if not target:
         raise HTTPException(status_code=404, detail="Project not found")
-    msg = bot.set_work_dir(LOCAL_USER, target["path"])
+    msg = bot.set_work_dir(user_id, target["path"])
     return {"message": msg, "path": target["path"]}
 
 @app.delete("/projects/{project_id}", dependencies=[Depends(require_module("coding_agent"))])
-def delete_project(project_id: str):
-    bot.remove_recent_project(LOCAL_USER, project_id)
+def delete_project(project_id: str, user_id: str = Depends(get_current_user_id)):
+    bot.remove_recent_project(user_id, project_id)
     return {"message": "Project removed from recent list"}
 
 @app.post("/approve/{req_id}", dependencies=[Depends(require_module("coding_agent"))])
@@ -767,6 +860,91 @@ def approve_tool(req_id: str, req: ApproveRequest):
     if not bot.approve_tool(req_id, req.approved):
         raise HTTPException(status_code=404, detail="Approval request not found or expired")
     return {"message": "Approval recorded"}
+
+
+# ── Isolated Coding Agent Sandbox Endpoints ───────────────────────────
+
+class SandboxFileWriteRequest(BaseModel):
+    path: str
+    content: str
+
+
+def _active_sandbox_dir(user_id: str) -> str:
+    if is_sandbox_mode():
+        return get_sandbox_workspace(user_id)
+    wd = bot.get_work_dir(user_id)
+    if wd and os.path.isdir(wd):
+        return wd
+    return get_sandbox_workspace(user_id)
+
+
+@app.get("/sandbox/info", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_info(user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    files = list_sandbox_files(ws)
+    return {
+        "sandbox_mode": is_sandbox_mode(),
+        "workspace_id": user_id,
+        "workspace_name": os.path.basename(os.path.normpath(ws)),
+        "file_count": len(files),
+        "total_bytes": sum(f["size_bytes"] for f in files),
+    }
+
+
+@app.get("/sandbox/files", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_files(user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    return {"files": list_sandbox_files(ws), "sandbox_mode": is_sandbox_mode()}
+
+
+@app.get("/sandbox/file", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_read_file(path: str = Query(...), user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    try:
+        content = read_sandbox_file(ws, path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"path": path, "content": content}
+
+
+@app.put("/sandbox/file", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_write_file(req: SandboxFileWriteRequest, user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    try:
+        info = write_sandbox_file(ws, req.path, req.content)
+        from app.core.project_map import invalidate_project_map
+        invalidate_project_map(ws)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **info}
+
+
+@app.delete("/sandbox/file", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_delete_file(path: str = Query(...), user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    try:
+        fp = resolve_within(ws, os.path.join(ws, path))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    if not os.path.isfile(fp):
+        raise HTTPException(status_code=404, detail="File not found")
+    os.remove(fp)
+    from app.core.project_map import invalidate_project_map
+    invalidate_project_map(ws)
+    return {"success": True, "deleted": path}
+
+
+@app.get("/sandbox/export", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_export(user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    data = export_sandbox_zip_bytes(ws)
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="doremon-sandbox.zip"'},
+    )
 
 
 # ── Production Multi-Tenancy, API Keys, Metering & Widget Routes ─────

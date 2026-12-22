@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     enabled_modules: str = "all"
     auth_required: bool = False
     rate_limit_rpm: int = 60
+    sandbox_mode: bool = False
+    sandbox_ttl_hours: int = 24
 
     max_hot_memories: int = 500
     stm_window: int = 6
@@ -72,3 +74,6 @@ ALLOWED_ORIGINS = settings.parsed_allowed_origins
 ENABLED_MODULES = settings.enabled_modules
 AUTH_REQUIRED = settings.auth_required
 RATE_LIMIT_RPM = settings.rate_limit_rpm
+SANDBOX_MODE = settings.sandbox_mode
+SANDBOX_TTL_HOURS = settings.sandbox_ttl_hours
+SANDBOX_DIR = os.path.join(PROJECTS_DIR, "sandbox")
