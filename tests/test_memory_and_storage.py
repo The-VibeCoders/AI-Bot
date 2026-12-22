@@ -94,6 +94,52 @@ class TestSQLiteStorageAndMigration(unittest.TestCase):
         self.assertTrue(os.path.isfile(s_file))
         self.assertTrue(os.path.isfile(p_file))
 
+    def test_chat_stream_preserves_full_history_past_stm_window(self):
+        from unittest.mock import MagicMock, patch
+        from app.core.agent import LocalDoremonMaster
+        from app.core.config import STM_WINDOW
+        from app.core.providers.base import CONTEXT_LENGTH_EXCEEDED, ProviderError
+
+        captured_messages = []
+
+        class FakeProvider:
+            def chat_stream(self, messages, stream=True, **kwargs):
+                captured_messages.append(messages)
+                yield f"reply #{len(captured_messages)}"
+
+        inst = LocalDoremonMaster(db_path=self.db_path)
+        sid = inst.get_active_session("u_hist")
+
+        with patch.object(inst.provider_manager, "get_provider", return_value=FakeProvider()), \
+             patch("app.core.agent.embed_or_none", return_value=None), \
+             patch("app.core.agent.is_module_enabled", return_value=False):
+            for i in range(1, 6):
+                list(inst.chat_stream("u_hist", f"Turn {i} message about history persistence", session_id=sid))
+
+        loaded = inst.store.load_session("u_hist", sid)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(len(loaded["messages"]), 10)  # All 5 turns (10 messages) kept!
+        self.assertIn("Turn 1 message", loaded["messages"][0]["content"])
+        self.assertTrue(loaded["title"].startswith("Turn 1 message"))
+        self.assertIn("Turn 1 message", loaded["summary"])
+
+        # Prompt sent on turn 5 was bounded to STM_WINDOW (6) + system + current user
+        last_prompt = captured_messages[-1]
+        self.assertEqual(len(last_prompt), 1 + STM_WINDOW + 1)
+        self.assertIn("Earlier Conversation Summary", last_prompt[0]["content"])
+
+        # CONTEXT_LENGTH_EXCEEDED shrinks prompt window without erasing saved history
+        bad_provider = MagicMock()
+        bad_provider.chat_stream.side_effect = ProviderError("too long", code=CONTEXT_LENGTH_EXCEEDED)
+        with patch.object(inst.provider_manager, "get_provider", return_value=bad_provider), \
+             patch("app.core.agent.embed_or_none", return_value=None), \
+             patch("app.core.agent.is_module_enabled", return_value=False):
+            list(inst.chat_stream("u_hist", "Turn 6 overflow", session_id=sid))
+
+        reloaded = inst.store.load_session("u_hist", sid)
+        self.assertEqual(len(reloaded["messages"]), 10)
+        self.assertEqual(inst._get_user_state("u_hist")["sessions"][sid]["context_window"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

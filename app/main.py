@@ -3,9 +3,9 @@ import json
 import uuid
 import tempfile
 import shutil
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -16,6 +16,7 @@ from app.core.modules import get_enabled_modules, is_module_enabled, require_mod
 from app.core.providers import key_store
 from app.core.providers.base import sanitize_error
 from app.core.security import get_current_user_id, is_valid_session_id, resolve_within, safe_filename
+from app.core.tenancy import RateLimiter, TenancyStore, origin_allowed
 from app.services.image_editing import image_editor
 from app.services import pdf_preview
 import httpx
@@ -34,7 +35,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def widget_cors_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/v1/widget/"):
+        origin = request.headers.get("Origin")
+        if request.method == "OPTIONS" and request.headers.get("Access-Control-Request-Method"):
+            headers = {
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, X-API-Key, Authorization",
+                "Vary": "Origin",
+            }
+            if origin:
+                headers["Access-Control-Allow-Origin"] = origin
+            return Response(status_code=204, headers=headers)
+        response = await call_next(request)
+        allowed_origin = getattr(request.state, "widget_cors_origin", None)
+        if allowed_origin:
+            response.headers["Access-Control-Allow-Origin"] = allowed_origin
+            response.headers["Vary"] = "Origin"
+        return response
+    return await call_next(request)
+
 bot = LocalDoremonMaster()
+tenancy = TenancyStore()
+rate_limiter = RateLimiter()
 
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 
@@ -127,7 +153,51 @@ def list_models():
             cloud.append(m)
         else:
             local.append(m)
-    return {"models": raw, "active": bot.get_current_model(LOCAL_USER), "cloud": cloud, "local": local}
+    statuses = bot.get_model_statuses()
+    status_map = {s["model_id"]: s for s in statuses}
+    return {
+        "models": raw,
+        "active": bot.get_current_model(LOCAL_USER),
+        "cloud": cloud,
+        "local": local,
+        "router_status": status_map,
+    }
+
+
+class ModelBudgetRequest(BaseModel):
+    model_id: str
+    tpm_limit: int | None = None
+    daily_limit: int | None = None
+
+
+@app.get("/models/status")
+def models_status(force_refresh: bool = Query(False)):
+    statuses = bot.get_model_statuses(force_refresh=force_refresh)
+    available = [s["model_id"] for s in statuses]
+    recommended = bot.model_router.select_best(
+        candidates=available,
+        needed_tokens=512,
+        provider_manager=bot.provider_manager,
+    ) if available else None
+    return {
+        "active": bot.get_current_model(LOCAL_USER),
+        "recommended": recommended["model_id"] if recommended else None,
+        "models": statuses,
+    }
+
+
+@app.post("/models/reset-cooldown")
+def reset_model_cooldown(model_id: str = Query(None)):
+    bot.model_router.reset_cooldown(model_id or None)
+    return {"message": f"Cooldown reset for {model_id or 'all models'}."}
+
+
+@app.post("/models/budget")
+def set_model_budget(req: ModelBudgetRequest):
+    if not req.model_id.strip():
+        raise HTTPException(status_code=400, detail="model_id is required")
+    bot.model_router.set_model_budget(req.model_id.strip(), req.tpm_limit, req.daily_limit)
+    return {"status": bot.model_router.get_model_status(req.model_id.strip())}
 
 @app.post("/models/switch")
 def switch_model(model: str = Query(...), session_id: str = Query(None)):
@@ -207,50 +277,6 @@ def remove_provider(name: str = Query(...)):
     raise HTTPException(status_code=404, detail=f"Provider '{name}' not found")
 
 
-@app.get("/ollama-cloud-models")
-def get_ollama_cloud_models():
-    """Fetch available Ollama cloud models by scraping the Ollama website."""
-    try:
-        response = httpx.get("https://ollama.com/search?c=cloud", timeout=15.0)
-        response.raise_for_status()
-        html = response.text
-        
-        # Extract model names from href="/library/xxx" links
-        model_matches = re.findall(r'href="/library/([^"]+)"', html)
-        # Remove duplicates while preserving order
-        seen = set()
-        unique_models = []
-        for model in model_matches:
-            if model not in seen:
-                seen.add(model)
-                unique_models.append(model)
-        
-        # Also try to get descriptions by looking for nearby text
-        models_with_info = []
-        for model_slug in unique_models[:50]:  # Limit to first 50 to avoid overload
-            # Try to find description near the model link
-            pattern = rf'href="/library/{re.escape(model_slug)}"[^>]*>([^<]+)</a>[^<]*<p[^>]*>([^<]*)</p>'
-            desc_match = re.search(pattern, html, re.IGNORECASE | re.DOTALL)
-            description = ""
-            if desc_match:
-                # Clean up the description
-                description = re.sub(r'\s+', ' ', desc_match.group(2)).strip()
-                if not description:
-                    description = desc_match.group(1).strip()
-            else:
-                # Fallback: just use the model slug as description
-                description = model_slug.replace('-', ' ').title()
-            
-            models_with_info.append({
-                "name": model_slug,
-                "description": description[:200]  # Limit description length
-            })
-        
-        return {"models": models_with_info}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch Ollama cloud models: {str(e)}")
-
-
 @app.post("/models/pull")
 def pull_ollama_model(model_id: str = Query(...)):
     """Pull an Ollama model (local or cloud) in the background."""
@@ -261,7 +287,7 @@ def pull_ollama_model(model_id: str = Query(...)):
             bot.invalidate_model_cache()
         except Exception as e:
             # Log error but don't crash the background thread
-            print(f"Error pulling model {model_id}: {e}")
+            logger.error("Error pulling model %s: %s", model_id, e)
     
     # Run pull in background thread to avoid blocking the API response
     thread = threading.Thread(target=pull_model, daemon=True)
@@ -453,6 +479,27 @@ def draw_image(req: DrawRequest, user_id: str = Depends(get_current_user_id)):
     msg, filename = bot.draw(req.prompt, req.seed)
     return {"success": bool(filename), "message": msg, "filename": filename}
 
+@app.get("/images", dependencies=[Depends(require_module("images"))])
+def list_images():
+    items = []
+    if os.path.isdir(IMAGES_DIR):
+        for fname in os.listdir(IMAGES_DIR):
+            ext = os.path.splitext(fname)[1].lower()
+            if ext not in image_editor.SUPPORTED_FORMATS:
+                continue
+            fp = os.path.join(IMAGES_DIR, fname)
+            if os.path.isfile(fp):
+                st = os.stat(fp)
+                items.append({
+                    "filename": fname,
+                    "url": f"/images/{fname}",
+                    "size_bytes": st.st_size,
+                    "timestamp": st.st_mtime,
+                })
+    items.sort(key=lambda x: x["timestamp"], reverse=True)
+    return {"images": items}
+
+
 @app.get("/images/{filename}")
 def get_image(filename: str):
     try:
@@ -484,6 +531,26 @@ def generate_pdf_route(req: PdfGenerateRequest, user_id: str = Depends(get_curre
         "filename": filename,
         "url": f"/pdfs/{filename}" if filename else None,
     }
+
+
+@app.get("/pdfs", dependencies=[Depends(require_module("pdf_gen"))])
+def list_generated_pdfs():
+    items = []
+    if os.path.isdir(PDFS_DIR):
+        for fname in os.listdir(PDFS_DIR):
+            if not fname.lower().endswith(".pdf"):
+                continue
+            fp = os.path.join(PDFS_DIR, fname)
+            if os.path.isfile(fp):
+                st = os.stat(fp)
+                items.append({
+                    "filename": fname,
+                    "url": f"/pdfs/{fname}",
+                    "size_bytes": st.st_size,
+                    "timestamp": st.st_mtime,
+                })
+    items.sort(key=lambda x: x["timestamp"], reverse=True)
+    return {"pdfs": items}
 
 
 @app.get("/pdfs/{filename}", dependencies=[Depends(require_module("pdf_gen"))])
@@ -586,6 +653,22 @@ def load_session(session_id: str, user_id: str = Depends(get_current_user_id)):
     
     return {"message": "Session loaded.", "messages": messages, "attachments": attachments}
 
+class SessionRenameRequest(BaseModel):
+    title: str
+
+
+@app.patch("/sessions/{session_id}")
+def rename_session(session_id: str, req: SessionRenameRequest, user_id: str = Depends(get_current_user_id)):
+    if not is_valid_session_id(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session ID")
+    title = (req.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title is required")
+    if not bot.rename_session(user_id, session_id, title):
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"message": "Session renamed", "id": session_id, "title": title[:120]}
+
+
 @app.delete("/sessions/{session_id}")
 def delete_session(session_id: str, user_id: str = Depends(get_current_user_id)):
     if not is_valid_session_id(session_id):
@@ -662,6 +745,269 @@ def approve_tool(req_id: str, req: ApproveRequest):
     if not bot.approve_tool(req_id, req.approved):
         raise HTTPException(status_code=404, detail="Approval request not found or expired")
     return {"message": "Approval recorded"}
+
+
+# ── Production Multi-Tenancy, API Keys, Metering & Widget Routes ─────
+
+def _extract_api_key(request: Request) -> str | None:
+    header_key = request.headers.get("X-API-Key")
+    if header_key:
+        return header_key.strip()
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return None
+
+
+def _resolve_admin_context(request: Request) -> dict | None:
+    """Validate admin API key when provided or when DOREMON_AUTH_REQUIRED=true."""
+    from app.core.config import AUTH_REQUIRED
+    raw_key = _extract_api_key(request)
+    if not raw_key:
+        if AUTH_REQUIRED:
+            raise HTTPException(status_code=401, detail="API key required")
+        return None
+    resolved = tenancy.resolve_api_key(raw_key)
+    if not resolved or resolved["key_type"] != "admin":
+        raise HTTPException(status_code=401, detail="Invalid or revoked admin API key")
+    return resolved
+
+
+def _resolve_widget_context(request: Request) -> dict:
+    raw_key = _extract_api_key(request)
+    if not raw_key:
+        raise HTTPException(status_code=401, detail="Widget API key required")
+    resolved = tenancy.resolve_api_key(raw_key)
+    if not resolved or resolved["key_type"] != "widget":
+        raise HTTPException(status_code=401, detail="Invalid or revoked widget API key")
+    tenant = resolved["tenant"]
+    origin = request.headers.get("Origin")
+    if not origin_allowed(origin, tenant["allowed_origins"]):
+        raise HTTPException(status_code=403, detail="Origin not allowed for this widget key")
+    if origin:
+        request.state.widget_cors_origin = origin
+    return resolved
+
+
+class TenantCreateRequest(BaseModel):
+    name: str
+    plan: str = "starter"
+    allowed_modules: list[str] | None = None
+    monthly_token_limit: int = 100000
+    monthly_image_limit: int = 50
+    allowed_origins: list[str] = []
+    rate_limit_rpm: int = 60
+
+
+class ApiKeyCreateRequest(BaseModel):
+    key_type: str = "admin"
+    name: str = ""
+    bot_id: str | None = None
+
+
+class BotCreateRequest(BaseModel):
+    tenant_id: str | None = None
+    name: str
+    system_prompt: str = ""
+    model: str = "llama3.2"
+    greeting: str = "Hi! How can I help you today?"
+    primary_color: str = "#6b5bff"
+    strict_rag: bool = False
+
+
+class WidgetChatRequest(BaseModel):
+    message: str
+    session_id: str | None = None
+
+
+@app.post("/v1/tenants")
+def create_tenant(req: TenantCreateRequest, request: Request):
+    _resolve_admin_context(request)
+    if not req.name.strip():
+        raise HTTPException(status_code=400, detail="Tenant name required")
+    tenant = tenancy.create_tenant(
+        name=req.name,
+        plan=req.plan,
+        allowed_modules=req.allowed_modules,
+        monthly_token_limit=req.monthly_token_limit,
+        monthly_image_limit=req.monthly_image_limit,
+        allowed_origins=req.allowed_origins,
+        rate_limit_rpm=req.rate_limit_rpm,
+    )
+    return {"tenant": tenant}
+
+
+@app.get("/v1/tenants")
+def list_tenants(request: Request):
+    ctx = _resolve_admin_context(request)
+    if ctx:
+        return {"tenants": [ctx["tenant"]]}
+    return {"tenants": tenancy.list_tenants()}
+
+
+@app.get("/v1/tenants/{tenant_id}")
+def get_tenant(tenant_id: str, request: Request):
+    ctx = _resolve_admin_context(request)
+    if ctx and ctx["tenant_id"] != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    tenant = tenancy.get_tenant(tenant_id)
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return {"tenant": tenant}
+
+
+@app.post("/v1/tenants/{tenant_id}/keys")
+def create_tenant_key(tenant_id: str, req: ApiKeyCreateRequest, request: Request):
+    ctx = _resolve_admin_context(request)
+    if ctx and ctx["tenant_id"] != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    if not tenancy.get_tenant(tenant_id):
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    try:
+        key = tenancy.create_api_key(tenant_id, key_type=req.key_type, name=req.name, bot_id=req.bot_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"key": key}
+
+
+@app.delete("/v1/keys/{key_id}")
+def revoke_key(key_id: str, request: Request):
+    ctx = _resolve_admin_context(request)
+    ok = tenancy.revoke_api_key(key_id, tenant_id=ctx["tenant_id"] if ctx else None)
+    if not ok:
+        raise HTTPException(status_code=404, detail="API key not found")
+    return {"message": "API key revoked"}
+
+
+@app.post("/v1/bots")
+def create_bot(req: BotCreateRequest, request: Request):
+    ctx = _resolve_admin_context(request)
+    target_tenant = ctx["tenant_id"] if ctx else req.tenant_id
+    if not target_tenant:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if ctx and req.tenant_id and req.tenant_id != ctx["tenant_id"]:
+        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+    if not tenancy.get_tenant(target_tenant):
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    created = tenancy.create_bot(
+        tenant_id=target_tenant,
+        name=req.name,
+        system_prompt=req.system_prompt,
+        model=req.model,
+        greeting=req.greeting,
+        primary_color=req.primary_color,
+        strict_rag=req.strict_rag,
+    )
+    return {"bot": created}
+
+
+@app.get("/v1/bots")
+def list_bots(request: Request, tenant_id: str | None = Query(None)):
+    ctx = _resolve_admin_context(request)
+    if ctx:
+        if tenant_id and tenant_id != ctx["tenant_id"]:
+            raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        target = ctx["tenant_id"]
+    else:
+        if not tenant_id:
+            raise HTTPException(status_code=400, detail="tenant_id query parameter required")
+        target = tenant_id
+    return {"bots": tenancy.list_bots(target)}
+
+
+@app.get("/v1/bots/{bot_id}/usage")
+def get_bot_usage(bot_id: str, request: Request, tenant_id: str | None = Query(None)):
+    ctx = _resolve_admin_context(request)
+    target = ctx["tenant_id"] if ctx else tenant_id
+    if not target:
+        raise HTTPException(status_code=400, detail="tenant_id is required")
+    if not tenancy.get_bot(target, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
+    return tenancy.get_usage_summary(target, bot_id=bot_id)
+
+
+@app.get("/v1/widget/config")
+def widget_config(request: Request):
+    ctx = _resolve_widget_context(request)
+    tenant = ctx["tenant"]
+    bot_info = tenancy.get_bot(tenant["id"], ctx["bot_id"])
+    if not bot_info:
+        raise HTTPException(status_code=404, detail="Widget bot not found")
+    return {
+        "name": bot_info["name"],
+        "greeting": bot_info["greeting"],
+        "primary_color": bot_info["primary_color"],
+    }
+
+
+@app.post("/v1/widget/chat")
+def widget_chat(req: WidgetChatRequest, request: Request):
+    ctx = _resolve_widget_context(request)
+    tenant = ctx["tenant"]
+    bot_info = tenancy.get_bot(tenant["id"], ctx["bot_id"])
+    if not bot_info:
+        raise HTTPException(status_code=404, detail="Widget bot not found")
+
+    if "chat" not in tenant["allowed_modules"]:
+        raise HTTPException(status_code=403, detail="Chat module not enabled for this tenant")
+
+    allowed, retry_after = rate_limiter.allow(f"{tenant['id']}:{ctx['id']}", rpm=tenant["rate_limit_rpm"])
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Rate limit exceeded. Retry in {retry_after}s.")
+
+    # Enforce monthly token quota
+    usage = tenancy.get_usage_summary(tenant["id"])
+    used_tokens = usage["totals"].get("chat_tokens", 0)
+    if tenant["monthly_token_limit"] > 0 and used_tokens >= tenant["monthly_token_limit"]:
+        raise HTTPException(status_code=429, detail="Monthly token quota exceeded")
+
+    message = (req.message or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Message is required")
+
+    sid = req.session_id if is_valid_session_id(req.session_id) else f"w_{uuid.uuid4().hex[:16]}"
+    scoped_user = f"{tenant['id']}__{bot_info['id']}"
+
+    # Replay recent multi-turn history scoped strictly to this tenant + bot
+    existing = bot.store.load_session(scoped_user, sid)
+    history = list(existing.get("messages", [])) if existing else []
+
+    rag_block = ""
+    if bot_info.get("strict_rag") and "rag" in tenant["allowed_modules"] and is_module_enabled("rag"):
+        try:
+            from app.utils.compat import embed_or_none
+            qvec = embed_or_none(message)
+            if qvec:
+                recalled = bot.db.recall(user_id=scoped_user, query_vector=qvec, limit=4)
+                if recalled and recalled != "No past memory available yet.":
+                    rag_block = (
+                        "\n\n[Tenant Knowledge Base]\n"
+                        "Answer ONLY using the context below when possible. "
+                        "If the answer is not present, state clearly that you do not have that information.\n\n"
+                        f"{recalled}"
+                    )
+        except Exception as e:
+            logger.warning("Widget scoped RAG failed for %s: %s", scoped_user, e)
+
+    try:
+        from app.core.config import STM_WINDOW
+        provider = bot.provider_manager.get_provider(bot_info["model"])
+        sys_prompt = (bot_info["system_prompt"] or f"You are {bot_info['name']}, a helpful website assistant.") + rag_block
+        msgs = [{"role": "system", "content": sys_prompt}] + history[-STM_WINDOW:] + [{"role": "user", "content": message}]
+        chunks = list(provider.chat_stream(messages=msgs, stream=True))
+        reply = "".join(chunks).strip()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(str(e)))
+
+    # Persist full widget transcript (never truncated)
+    history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": reply}])
+    title = next((m["content"][:30] + "..." for m in history if m["role"] == "user"), bot_info["name"])
+    bot.store.save_session(user_id=scoped_user, session_id=sid, title=title, messages=history, attachments=[])
+
+    est_tokens = max(1, (len(message) + len(reply)) // 4)
+    tenancy.record_usage(tenant["id"], "chat_tokens", units=est_tokens, bot_id=bot_info["id"])
+    return {"session_id": sid, "reply": reply, "tokens_estimated": est_tokens}
+
 
 if __name__ == "__main__":
     import uvicorn

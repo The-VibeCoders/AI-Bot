@@ -1,6 +1,6 @@
 # Doremon Local AI Engine
 
-Doremon is a modular, local-first AI engine with a FastAPI backend, a vanilla-JS web UI, and a terminal CLI. It supports **7 LLM providers with native tool calling**, a **resilient 4-tier PDF reading & generation pipeline**, **hybrid BM25 + vector retrieval**, **SQLite persistence with rolling summaries and Fact Memory**, **VRAM-aware Stable Diffusion image generation/editing**, SSRF-hardened web research, an autonomous **self-verifying Coding Agent**, and **feature-flag packaging (`DOREMON_ENABLED_MODULES`)** so capabilities can be enabled or deployed independently.
+Doremon is a modular, local-first AI engine with a FastAPI backend, a minimalist obsidian web UI, an embeddable Shadow DOM website widget, and a terminal CLI. It supports **7 LLM providers with native tool calling**, a **token-aware `ModelRouter` with `auto` failover**, a **resilient 4-tier PDF reading & generation pipeline**, **hybrid BM25 + vector retrieval**, **SQLite persistence with full history, rolling summaries, and Fact Memory**, **VRAM-aware Stable Diffusion image generation/editing**, SSRF-hardened web research, an autonomous **self-verifying Coding Agent**, **multi-tenancy / hashed API keys / metering**, and **feature-flag packaging (`DOREMON_ENABLED_MODULES`)**.
 
 > Single local user (`local_user`) out of the box, binding safely to `127.0.0.1:8000` with restricted CORS and symlink-safe path guards.
 
@@ -31,11 +31,20 @@ Doremon is a modular, local-first AI engine with a FastAPI backend, a vanilla-JS
 - **Standard Mode Tools & SSRF-Hardened Web Search:**
   - Tools: `web_search`, `fetch_url`, `generate_image`, `generate_pdf`.
   - DNS-checked public-IP-only URL fetching on every redirect hop with a `512 KB` byte cap, plus smart `should_auto_search()` routing so greetings and coding prompts don't trigger unnecessary web searches.
-- **SQLite Persistence, Rolling Summaries & Fact Memory:**
+- **Token-Aware Auto Model Routing & Failover:**
+  - Defaults to `auto` mode (`app/core/providers/model_router.py`), ranking available models by **remaining token headroom**, live cooldown state, reliability, vision capability, and native tool support.
+  - Captures live `x-ratelimit-*` / `anthropic-ratelimit-*` / `retry-after` headers via SDK `.with_raw_response.create()` (OpenAI, OpenAI-compatible, Anthropic), with SQLite-persisted daily/1-minute usage tracking and smart error-message cooldown parsing.
+  - Pre-token automatic failover retries on the next healthy model on `429`, `503`, network, timeout, auth, or `404` errors; cooldowns and budgets are manageable via `/models/status`, `/models/budget`, and `/models/reset-cooldown`.
+- **SQLite Persistence, Full History, Rolling Summaries & Fact Memory:**
   - Thread-safe local SQLite store (`data/doremon.db`, WAL mode, foreign keys + cascade deletes) for sessions, messages, attachments, recent projects, and pinned user facts — with one-time non-destructive migration from legacy JSON files.
-  - Trimmed turns fold into a rolling session summary instead of being lost, and explicit cues (*"remember that..."*, *"always use..."*) promote to Fact Memory.
-- **Modern GPT-Style Web Composer:**
-  - Single morphing **Send / Stop** button, left-side **`+` menu** (Upload file, Generate image, Edit image, New chat), image-generation mode chip, auto-resizing textarea, `tool_status` toasts, and raw `tool_call` blocks hidden from the chat bubble.
+  - **Full chat transcripts are preserved forever** (only the LLM prompt window is bounded to `STM_WINDOW` with an `[Earlier Conversation Summary]` of older turns).
+  - Explicit cues (*"remember that..."*, *"always use..."*) promote to Fact Memory.
+- **Minimal Obsidian Web UI (Hermes-Inspired):**
+  - Matte obsidian/amber dark theme with thin-stroke inline SVGs, collapsible sidebar with **thread search** and **`⋯` Rename / Delete** menu, clickable active model pill with live token/cooldown badges, unified tabbed **Memory** (`Pinned Facts` | `Recent Vectors`) and **Settings** (`Models` | `Providers` | `System`) modals, **Library** modal (`Images` | `PDFs`), **`+` composer menu** (Upload file, Generate image, Generate PDF, Edit image), and morphing **Send / Stop** button.
+- **Multi-Tenancy, Embeddable Website Widget & Docker:**
+  - SQLite-backed tenants, bots, **SHA-256 hashed API keys** (`sk_live_` admin, `pk_live_` widget), sliding-window RPM rate limiting, monthly token quotas, and usage metering under `/v1/*`.
+  - Self-contained Shadow DOM widget (`static/widget.js`) with Origin allowlisting, dynamic CORS middleware, persistent multi-turn widget sessions, and tenant-scoped `strict_rag` retrieval.
+  - Includes `Dockerfile` (CPU), `Dockerfile.gpu` (CUDA 12.4), `docker-compose.yml`, and `.github/workflows/ci.yml`.
 
 ## Tech Stack
 
@@ -63,10 +72,12 @@ AI-Bot/
 │   │   ├── project_map.py                # Automatic workspace map builder
 │   │   ├── security.py                   # Path jail, safe filenames, session ID validation
 │   │   ├── storage.py                    # SQLite persistence + one-time JSON migration
+│   │   ├── tenancy.py                    # Multi-tenant registry, hashed API keys, RPM limiter
 │   │   ├── understanding.py              # TurnPlan router, budgets, JSON repair, schema validation
 │   │   └── providers/
-│   │       ├── base.py                   # LLMProvider ABC, retries, error classification
+│   │       ├── base.py                   # LLMProvider ABC, retries, raw-header helper, error classifier
 │   │       ├── manager.py                # Model ID -> provider resolution
+│   │       ├── model_router.py           # Token-aware auto-router, cooldowns, SQLite budgets
 │   │       ├── key_store.py              # Atomic 0o600 Fernet-encrypted API key store
 │   │       ├── ollama_provider.py
 │   │       ├── openai_provider.py
@@ -93,10 +104,16 @@ AI-Bot/
 │       ├── image_intent.py               # Natural-language image prompt detector
 │       └── search_intent.py              # Smart auto web-search detector
 ├── static/
-│   ├── index.html                        # SPA frontend
-│   ├── styles.css                        # Dark theme UI
-│   └── App.js                            # Composer, streaming, modals, tool/PDF/image cards
-├── tests/                                # 17 unit test suites (93 tests)
+│   ├── index.html                        # Minimal obsidian SPA frontend
+│   ├── styles.css                        # Unified design tokens & modal system
+│   ├── App.js                            # Composer, streaming, modals, router badges, chat menu
+│   └── widget.js                         # Self-contained Shadow DOM embeddable chat widget
+├── tests/                                # 19 unit test suites (112 tests)
+├── .github/workflows/ci.yml              # GitHub Actions CI (tests + chat-only boot check)
+├── Dockerfile                            # CPU image (python:3.13-slim)
+├── Dockerfile.gpu                        # GPU image (CUDA 12.4 runtime)
+├── docker-compose.yml                    # Local persistent compose stack
+├── .dockerignore
 ├── cli.py                                # Terminal chat client with interactive approvals
 ├── pyproject.toml                        # Optional extras: rag, images, dev, all
 ├── requirements.txt                      # Full Python dependency list
@@ -153,6 +170,8 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 | `DOREMON_PORT` | `8000` | Server port |
 | `DOREMON_ALLOWED_ORIGINS` | `http://127.0.0.1:8000,http://localhost:8000` | Comma-separated CORS origins |
 | `DOREMON_ENABLED_MODULES` | `all` | Comma-separated subset of `chat,rag,web,images,pdf_gen,coding_agent` |
+| `DOREMON_AUTH_REQUIRED` | `false` | Require `sk_live_` admin API key on `/v1/*` management routes |
+| `DOREMON_RATE_LIMIT_RPM` | `60` | Default sliding-window RPM rate limit |
 | `DOREMON_LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DOREMON_LOG_FORMAT` | `text` | `text` or `json` |
 | `DOREMON_APPROVAL_TIMEOUT` | `120` | Seconds before pending tool approvals expire |
@@ -164,10 +183,11 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 ## Key API Endpoints
 
 - **Chat & Health:** `GET /health`, `GET /chat` (SSE), `POST /cancel`
-- **Models & Providers:** `GET /models`, `POST /models/switch`, `POST /models/add`, `POST /models/remove`, `POST /models/pull`, `GET /providers`, `POST /providers/add`, `POST /providers/remove`
-- **Files, PDFs & Memory:** `POST /upload`, `GET /uploads/{filename}`, `POST /pdf/generate`, `GET /pdfs/{filename}`, `GET /memory/stats`, `GET /memory/recent`, `DELETE /memory/context`, `DELETE /memory/wipe`, `GET/POST /memory/facts`, `DELETE /memory/facts/{fact_id}`
+- **Models, Routing & Providers:** `GET /models`, `GET /models/status`, `POST /models/switch`, `POST /models/budget`, `POST /models/reset-cooldown`, `POST /models/add`, `POST /models/remove`, `POST /models/pull`, `GET /providers`, `POST /providers/add`, `POST /providers/remove`
+- **Files, Library, PDFs & Memory:** `POST /upload`, `GET /uploads/{filename}`, `GET /images`, `GET /pdfs`, `POST /pdf/generate`, `GET /pdfs/{filename}`, `GET /memory/stats`, `GET /memory/recent`, `DELETE /memory/context`, `DELETE /memory/wipe`, `GET/POST /memory/facts`, `DELETE /memory/facts/{fact_id}`
 - **Images:** `POST /draw`, `GET /images/{filename}`, `POST /image/upload`, `POST /image/edit`, `POST /image/ai-edit`
-- **Sessions, Projects & Coding Agent:** `GET /sessions`, `POST /sessions/new`, `POST/DELETE /sessions/{session_id}`, `GET /personalities`, `POST /personalities/switch`, `GET /work-dir`, `POST /work-dir/set`, `GET /projects`, `POST /projects/switch`, `DELETE /projects/{project_id}`, `POST /git/undo`, `POST /git/redo`, `POST /approve/{req_id}`
+- **Sessions, Projects & Coding Agent:** `GET /sessions`, `POST /sessions/new`, `POST/PATCH/DELETE /sessions/{session_id}`, `GET /personalities`, `POST /personalities/switch`, `GET /work-dir`, `POST /work-dir/set`, `GET /projects`, `POST /projects/switch`, `DELETE /projects/{project_id}`, `POST /git/undo`, `POST /git/redo`, `POST /approve/{req_id}`
+- **Multi-Tenancy & Embeddable Widget:** `GET/POST /v1/tenants`, `GET /v1/tenants/{tenant_id}`, `POST /v1/tenants/{tenant_id}/keys`, `DELETE /v1/keys/{key_id}`, `GET/POST /v1/bots`, `GET /v1/bots/{bot_id}/usage`, `GET /v1/widget/config`, `POST /v1/widget/chat`
 
 ## CLI Commands
 
@@ -188,7 +208,7 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Currently **93 unit tests** covering security/path guards, provider adapters & native tool calling, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
+Currently **112 unit tests** covering security/path guards, provider adapters & native tool calling, raw rate-limit header capture, token-aware `ModelRouter` & auto-failover, multi-tenancy/widget CORS/history/strict RAG, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, full-history preservation, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
 
 ## License
 

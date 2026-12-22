@@ -3,14 +3,13 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>Doremon AI</title>
+<title>Doremon</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@300;400;500;700&family=Google+Sans:wght@400;500;700&display=swap" rel="stylesheet"/>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🤖</text></svg>">
-
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22><rect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%2316161b%22/><path d=%22M10 10h6a6 6 0 0 1 0 12h-6z%22 fill=%22none%22 stroke=%22%23e0a458%22 stroke-width=%222.5%22/></svg>">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
-<link rel="stylesheet" href="/static/styles.css?v=4"/>
+<link rel="stylesheet" href="/static/styles.css?v=8"/>
 </head>
 <body>
 
@@ -20,86 +19,95 @@
 <aside id="sidebar">
   <div class="sidebar-header">
     <div class="logo">
-      <div class="logo-icon">🤖</div>
+      <div class="logo-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 5h6a7 7 0 0 1 0 14H7z"/></svg>
+      </div>
       <span>Doremon</span>
     </div>
   </div>
 
-  <button class="new-chat-btn" id="new-chat-btn">
-    <span>➕</span> New Chat
-  </button>
+  <div class="sidebar-top-actions">
+    <button type="button" class="new-chat-btn" id="new-chat-btn">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+      <span>New Chat</span>
+    </button>
+    <div id="personality-selector" class="personality-selector"></div>
+  </div>
 
-  <!-- History -->
+  <!-- Threads -->
   <div class="history-section">
-    <div class="section-label">Recent Chats</div>
+    <div class="section-label">Threads</div>
+    <input type="text" id="thread-search-input" class="thread-search" placeholder="Filter threads..." aria-label="Filter threads"/>
     <div id="history-list"></div>
   </div>
 
-  <!-- Personality -->
-  <div class="sidebar-section personality-section">
-    <div class="section-label">Personality</div>
-    <div id="personality-selector" class="personality-selector">
-      <div style="color:#666;font-size:11px;padding:8px;">Loading...</div>
-    </div>
-  </div>
+  <!-- Coding Agent workspace panel (shown only in coding_agent mode) -->
+  <div id="personality-sidebar-ui" style="display:none;"></div>
 
-  <!-- Personality-specific sidebar controls -->
-  <div id="personality-sidebar-ui"></div>
+  <!-- Hidden file input used by composer + menu -->
+  <input type="file" id="file-input" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.txt,.py,.js,.ts,.html,.css,.json,.md,.csv,.xml,.yaml,.yml" style="display:none;"/>
 
-  <!-- Tools -->
-  <div class="sidebar-tools">
-    <button class="tool-btn" id="upload-btn-tool">
-      <span class="tool-btn-icon">📄</span> Upload File
-    </button>
-    <input type="file" id="file-input" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.txt,.py,.js,.ts,.html,.css,.json,.md,.csv,.xml,.yaml,.yml"/>
-    
-    <button class="tool-btn" id="view-mem-btn">
-      <span class="tool-btn-icon">🧠</span> View Memories
-    </button>
-    
-    <button class="tool-btn" id="model-btn">
-      <span class="tool-btn-icon">⚙️</span> Change Model
-    </button>
-    
-    <button class="tool-btn" id="wipe-btn">
-      <span class="tool-btn-icon">🗑️</span> Wipe Memory
-    </button>
-    
-    <button class="tool-btn" id="providers-btn">
-      <span class="tool-btn-icon">🔌</span> Providers
-    </button>
-    
-    <div class="stats-display" id="stats-display">
-      <span>🧠 <span id="memory-count">0</span> memories</span>
-    </div>
-  </div>
-
-  <!-- Upload Status -->
+  <!-- Upload status -->
   <div class="upload-section">
     <div class="upload-progress" id="upload-progress">
       <div class="upload-progress-bar" id="upload-bar"></div>
     </div>
-    <div id="upload-result"></div>
+    <div id="upload-result" class="upload-result"></div>
+  </div>
+
+  <!-- Control Center Footer -->
+  <div class="sidebar-footer">
+    <button type="button" class="nav-btn" id="memory-btn">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+      <span>Memory</span>
+    </button>
+    <button type="button" class="nav-btn" id="library-btn">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+      <span>Library</span>
+    </button>
+    <button type="button" class="nav-btn" id="settings-btn">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Settings</span>
+    </button>
+
+    <div class="status-strip" id="health-badge" title="Checking system status...">
+      <span class="status-strip-left">
+        <span class="status-dot" id="health-dot"></span>
+        <span id="health-text">connecting</span>
+      </span>
+      <span><span id="memory-count">0</span> vec</span>
+    </div>
   </div>
 </aside>
 
 <!-- Main Area -->
 <main id="main">
   <header id="header">
-    <button class="menu-btn" id="toggle-sidebar">☰</button>
-    <div class="header-title">Doremon AI Agent</div>
+    <button type="button" class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
+    </button>
+    <div class="header-title" id="header-mode-label">Standard</div>
     <div class="header-actions">
-      <span class="header-btn" id="active-model-label">—</span>
+      <button type="button" class="model-pill" id="model-pill-btn" title="Switch model">
+        <span class="status-dot online" aria-hidden="true"></span>
+        <span class="model-pill-label" id="active-model-label">—</span>
+      </button>
     </div>
   </header>
 
   <div id="chat-window">
     <div id="welcome">
-      <div class="welcome-icon">🤖</div>
-      <div class="welcome-title">Welcome to Doremon</div>
+      <div class="welcome-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 5h6a7 7 0 0 1 0 14H7z"/></svg>
+      </div>
+      <div class="welcome-title">What are we building?</div>
       <div class="welcome-subtitle">
-        Your private, local AI assistant. Everything stays on your machine.<br/>
-        Start a conversation or upload a PDF to get started.
+        Local-first AI workspace with persistent memory, document reading, image tools, and sandboxed coding.
+      </div>
+      <div class="welcome-prompts">
+        <button type="button" class="prompt-chip" data-prompt="Summarize the key files in my working directory">Inspect project</button>
+        <button type="button" class="prompt-chip" data-prompt="Create an image of a minimalist dark desk setup with warm amber lighting">Generate image</button>
+        <button type="button" class="prompt-chip" data-prompt="Remember that I prefer concise, direct answers with code first">Save preference</button>
       </div>
     </div>
   </div>
@@ -107,48 +115,47 @@
   <div id="input-container">
     <div id="input-wrapper">
       <div id="composer-chips"></div>
-      <div id="pending-attachments" style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px; padding:0 8px;"></div>
+      <div id="pending-attachments"></div>
       <div id="input-box">
         <div class="attach-menu-wrap">
-          <button type="button" class="attach-trigger-btn" id="attach-menu-btn" title="Add files & tools" aria-label="Add files and tools" aria-haspopup="true" aria-expanded="false">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+          <button type="button" class="attach-trigger-btn" id="attach-menu-btn" title="Attach or run tool" aria-label="Attach or run tool" aria-haspopup="true" aria-expanded="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
           </button>
           <div id="attach-menu" class="attach-menu" role="menu" aria-hidden="true">
             <button type="button" class="attach-menu-item" id="upload-btn" role="menuitem">
               <span class="attach-menu-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
               </span>
               <span class="attach-menu-text">
                 <span class="attach-menu-title">Upload file</span>
-                <span class="attach-menu-desc">PDF, code, images, or text</span>
+                <span class="attach-menu-desc">PDF, code, images, text</span>
               </span>
             </button>
             <button type="button" class="attach-menu-item" id="draw-btn" role="menuitem">
               <span class="attach-menu-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
               </span>
               <span class="attach-menu-text">
                 <span class="attach-menu-title">Generate image</span>
-                <span class="attach-menu-desc">Create an image with AI</span>
+                <span class="attach-menu-desc">Toggle image prompt mode</span>
+              </span>
+            </button>
+            <button type="button" class="attach-menu-item" id="pdf-gen-menu-btn" role="menuitem">
+              <span class="attach-menu-icon">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+              </span>
+              <span class="attach-menu-text">
+                <span class="attach-menu-title">Generate PDF</span>
+                <span class="attach-menu-desc">Markdown to styled PDF</span>
               </span>
             </button>
             <button type="button" class="attach-menu-item" id="img-btn" role="menuitem">
               <span class="attach-menu-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
               </span>
               <span class="attach-menu-text">
                 <span class="attach-menu-title">Edit image</span>
-                <span class="attach-menu-desc">Open the image editor</span>
-              </span>
-            </button>
-            <div class="attach-menu-divider"></div>
-            <button type="button" class="attach-menu-item" id="clear-btn" role="menuitem">
-              <span class="attach-menu-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3"/></svg>
-              </span>
-              <span class="attach-menu-text">
-                <span class="attach-menu-title">New chat</span>
-                <span class="attach-menu-desc">Clear context and start fresh</span>
+                <span class="attach-menu-desc">Resize, filter, or AI edit</span>
               </span>
             </button>
           </div>
@@ -157,15 +164,15 @@
         <div class="input-actions">
           <button type="button" class="send-btn" id="send-btn" title="Send message" aria-label="Send message">
             <span class="btn-icon icon-send">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
             </span>
             <span class="btn-icon icon-stop">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
             </span>
           </button>
         </div>
       </div>
-      <div class="input-hint">Doremon can make mistakes. Please verify important information.</div>
+      <div class="input-hint">local workspace · verify critical outputs</div>
     </div>
   </div>
 </main>
@@ -174,24 +181,215 @@
 
 <div id="toast"></div>
 
+<!-- ═══ All modals placed ABOVE App.js so bindings never hit null ═══ -->
+
+<!-- Unified Memory Modal (Pinned Facts + Vector Memories + Wipe) -->
+<div id="memory-modal" class="modal" style="display:none;">
+  <div class="modal-content">
+    <div class="modal-header">
+      <span>Memory</span>
+      <button type="button" class="modal-close" id="memory-modal-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="tab-bar">
+        <button type="button" class="tab-btn active" id="mem-tab-facts">Pinned Facts</button>
+        <button type="button" class="tab-btn" id="mem-tab-vectors">Recent Vectors</button>
+      </div>
+      <div id="mem-panel-facts">
+        <div class="inline-row field-group">
+          <input type="text" class="input" id="fact-input" placeholder="e.g. Always use pytest for tests"/>
+          <button type="button" class="btn primary" id="fact-add-btn">Pin</button>
+        </div>
+        <div id="facts-list" class="row-list"></div>
+      </div>
+      <div id="mem-panel-vectors" style="display:none;">
+        <div id="vectors-list" class="row-list"></div>
+        <div style="margin-top:12px;display:flex;justify-content:flex-end;">
+          <button type="button" class="btn danger sm" id="wipe-btn">Wipe Vector Memory</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Media Library Modal (Images & PDFs) -->
+<div id="library-modal" class="modal" style="display:none;">
+  <div class="modal-content wide">
+    <div class="modal-header">
+      <span>Library</span>
+      <button type="button" class="modal-close" id="library-modal-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="tab-bar">
+        <button type="button" class="tab-btn active" id="lib-tab-images">Images</button>
+        <button type="button" class="tab-btn" id="lib-tab-pdfs">PDFs</button>
+      </div>
+      <div id="library-grid" class="library-grid"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Unified Settings / Control Center Modal (Models + Providers + System) -->
+<div id="settings-modal" class="modal" style="display:none;">
+  <div class="modal-content">
+    <div class="modal-header">
+      <span>Settings</span>
+      <button type="button" class="modal-close" id="settings-modal-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="tab-bar">
+        <button type="button" class="tab-btn active" id="set-tab-models">Models</button>
+        <button type="button" class="tab-btn" id="set-tab-providers">Providers</button>
+        <button type="button" class="tab-btn" id="set-tab-system">System</button>
+      </div>
+
+      <div id="set-panel-models">
+        <div class="field-label">Active: <span id="model-modal-current">—</span></div>
+        <div id="model-modal-list" class="row-list" style="margin-bottom:12px;"></div>
+        <div class="inline-row">
+          <button type="button" class="btn primary" id="add-model-btn" style="flex:1;">Add Model</button>
+          <button type="button" class="btn" id="reset-cooldowns-btn" title="Clear rate-limit cooldowns for all models">Reset Cooldowns</button>
+        </div>
+      </div>
+
+      <div id="set-panel-providers" style="display:none;">
+        <div id="providers-list" class="row-list" style="margin-bottom:12px;"></div>
+        <button type="button" class="btn primary full" id="add-provider-btn">Add Provider</button>
+      </div>
+
+      <div id="set-panel-system" style="display:none;">
+        <div id="system-health-panel" class="sys-grid"></div>
+        <div class="field-label" style="margin-top:14px;">Enabled Modules</div>
+        <div id="system-modules-list" class="module-pills"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Add Model Modal -->
+<div id="add-model-modal" class="modal" style="display:none;">
+  <div class="modal-content narrow">
+    <div class="modal-header">
+      <span>Add Model</span>
+      <button type="button" class="modal-close" id="add-model-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="field-group">
+        <label class="field-label" for="add-model-provider">Provider</label>
+        <select class="select" id="add-model-provider">
+          <option value="ollama">Ollama (Local)</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="add-model-id">Model ID</label>
+        <input type="text" class="input" id="add-model-id" placeholder="e.g. llama3.2, gpt-4o, claude-3-5-sonnet-latest"/>
+      </div>
+      <div class="field-group" id="add-model-api-section" style="display:none;">
+        <label class="field-label" for="add-model-api-key">API Key</label>
+        <input type="password" class="input" id="add-model-api-key" placeholder="Leave blank to reuse stored key"/>
+      </div>
+      <div id="add-model-error" class="form-error"></div>
+      <button type="button" class="btn primary full" id="add-model-submit">Add Model</button>
+      <div style="margin-top:10px;text-align:center;font-size:12px;color:var(--text-muted);">
+        Need a provider first? <a href="#" id="add-model-add-provider-link">Add provider</a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Add Provider Modal -->
+<div id="add-provider-modal" class="modal" style="display:none;">
+  <div class="modal-content narrow">
+    <div class="modal-header">
+      <span>Add Provider</span>
+      <button type="button" class="modal-close" id="add-provider-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="field-group">
+        <label class="field-label">Presets</label>
+        <div id="provider-presets" class="preset-grid">
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('groq')">Groq</button>
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('anthropic')">Claude</button>
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('openai')">OpenAI</button>
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('gemini')">Gemini</button>
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('openrouter')">OpenRouter</button>
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('deepseek')">DeepSeek</button>
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('mistral')">Mistral</button>
+          <button type="button" class="preset-chip" onclick="applyProviderPreset('cohere')">Cohere</button>
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="add-provider-name">Name</label>
+        <input type="text" class="input" id="add-provider-name" placeholder="e.g. groq, openai, deepseek"/>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="add-provider-type">API Type</label>
+        <select class="select" id="add-provider-type" onchange="toggleProviderFields()">
+          <option value="openai_compatible">OpenAI Compatible</option>
+          <option value="anthropic">Anthropic (Claude)</option>
+          <option value="openai">OpenAI</option>
+          <option value="gemini">Google Gemini</option>
+          <option value="mistral">Mistral</option>
+          <option value="cohere">Cohere</option>
+        </select>
+      </div>
+      <div class="field-group" id="add-provider-base-url-section">
+        <label class="field-label" for="add-provider-base-url">Base URL</label>
+        <input type="text" class="input" id="add-provider-base-url" placeholder="https://api.groq.com/openai/v1"/>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="add-provider-api-key">API Key</label>
+        <input type="password" class="input" id="add-provider-api-key" placeholder="API key"/>
+      </div>
+      <div id="add-provider-error" class="form-error"></div>
+      <button type="button" class="btn primary full" id="add-provider-submit">Add Provider</button>
+    </div>
+  </div>
+</div>
+
+<!-- Generate PDF Modal -->
+<div id="pdf-gen-modal" class="modal" style="display:none;">
+  <div class="modal-content">
+    <div class="modal-header">
+      <span>Generate PDF</span>
+      <button type="button" class="modal-close" id="pdf-gen-modal-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="field-group">
+        <label class="field-label" for="pdf-gen-title">Title</label>
+        <input type="text" class="input" id="pdf-gen-title" placeholder="Document title"/>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="pdf-gen-content">Content (Markdown)</label>
+        <textarea class="textarea mono" id="pdf-gen-content" rows="7" placeholder="## Heading&#10;&#10;- Bullet point"></textarea>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="pdf-gen-filename">Filename (optional)</label>
+        <input type="text" class="input" id="pdf-gen-filename" placeholder="report.pdf"/>
+      </div>
+      <button type="button" class="btn primary full" id="pdf-gen-submit">Create PDF</button>
+    </div>
+  </div>
+</div>
+
 <!-- Image Editor Modal -->
 <div id="img-editor-modal" class="modal" style="display:none;">
   <div class="modal-content">
     <div class="modal-header">
-      <span>🖼️ Image Editor</span>
-      <button class="modal-close" onclick="closeImageEditor()">&times;</button>
+      <span>Image Editor</span>
+      <button type="button" class="modal-close" onclick="closeImageEditor()">&times;</button>
     </div>
     <div class="modal-body">
       <div class="img-upload-area" id="img-upload-area">
         <input type="file" id="img-file-input" accept="image/*" style="display:none;"/>
-        <button class="upload-img-btn" onclick="document.getElementById('img-file-input').click()">📁 Upload Image</button>
+        <button type="button" class="btn" onclick="document.getElementById('img-file-input').click()">Select Image</button>
       </div>
       <div id="img-preview" style="display:none;">
-        <img id="preview-img" style="max-width:100%;border-radius:8px;margin-bottom:12px;"/>
-        <div id="img-info" style="margin-bottom:12px;font-size:12px;color:#888;"></div>
+        <img id="preview-img" style="max-width:100%;border-radius:8px;margin-bottom:8px;border:1px solid var(--border);"/>
+        <div id="img-info" style="margin-bottom:10px;font-family:var(--font-mono);font-size:11px;color:var(--text-muted);"></div>
       </div>
       <div id="edit-actions" style="display:none;">
-        <label>Action:</label>
+        <label class="field-label" for="edit-action-select">Action</label>
         <select id="edit-action-select">
           <option value="ai_edit">AI Edit (Stable Diffusion)</option>
           <option value="resize">Resize</option>
@@ -209,164 +407,35 @@
         </select>
         <div id="edit-params"></div>
         <div class="edit-buttons">
-          <button class="edit-btn primary" id="apply-edit-btn">Apply</button>
-          <button class="edit-btn" id="reset-img-btn">Reset</button>
+          <button type="button" class="edit-btn primary" id="apply-edit-btn">Apply</button>
+          <button type="button" class="edit-btn" id="reset-img-btn">Reset</button>
         </div>
       </div>
       <div id="edit-result" style="display:none;margin-top:12px;">
-        <img id="result-img" style="max-width:100%;border-radius:8px;"/>
+        <img id="result-img" style="max-width:100%;border-radius:8px;border:1px solid var(--border);"/>
       </div>
     </div>
   </div>
 </div>
 
-<!-- Model Selector Modal -->
-<div id="model-modal" class="modal" style="display:none;">
-  <div class="modal-content" style="max-width:420px;">
-    <div class="modal-header">
-      <span>⚙️ Change Model</span>
-      <button class="modal-close" id="model-modal-close">&times;</button>
-    </div>
-    <div class="modal-body">
-      <div style="margin-bottom:12px;font-size:13px;color:#aaa;">Current: <strong id="model-modal-current" style="color:#fff;">—</strong></div>
-      <div id="model-modal-list" style="max-height:300px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;"></div>
-      <button class="model-item" id="add-model-btn" style="justify-content:center;font-weight:600;">➕ Add New Model</button>
-    </div>
-  </div>
-</div>
-
-<!-- Add Model Modal -->
-<div id="add-model-modal" class="modal" style="display:none;">
-  <div class="modal-content" style="max-width:400px;">
-    <div class="modal-header">
-      <span>➕ Add New Model</span>
-      <button class="modal-close" id="add-model-close">&times;</button>
-    </div>
-    <div class="modal-body">
-      <div style="margin-bottom:12px;">
-        <label style="display:block;margin-bottom:4px;color:#aaa;font-size:13px;">Provider</label>
-        <select id="add-model-provider" style="width:100%;padding:10px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #444;box-sizing:border-box;">
-          <option value="ollama">Ollama (Local)</option>
-        </select>
-      </div>
-      <div style="margin-bottom:12px;">
-        <label style="display:block;margin-bottom:4px;color:#aaa;font-size:13px;">Model ID</label>
-        <input type="text" id="add-model-id" placeholder="e.g. llama3.2, gpt-4, claude-3-sonnet-20240229" style="width:100%;padding:10px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #444;box-sizing:border-box;" />
-      </div>
-      <div id="add-model-api-section" style="margin-bottom:16px;display:none;">
-        <label style="display:block;margin-bottom:4px;color:#aaa;font-size:13px;">API Key</label>
-        <input type="password" id="add-model-api-key" placeholder="sk-..." style="width:100%;padding:10px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #444;box-sizing:border-box;" />
-      </div>
-      <div id="add-model-error" style="color:#ff5b5b;font-size:13px;margin-bottom:10px;min-height:20px;"></div>
-      <button id="add-model-submit" style="width:100%;padding:12px;font-size:15px;font-weight:600;background:#6b5bff;border:none;border-radius:6px;color:#fff;cursor:pointer;">Add Model</button>
-      <div style="margin-top:12px;text-align:center;font-size:12px;color:#888;">Need a new provider? <a href="#" id="add-model-add-provider-link" style="color:#8ab4f8;">Add Provider</a></div>
-    </div>
-  </div>
-</div>
-
-<!-- Provider Manager Modal -->
-<div id="providers-modal" class="modal" style="display:none;">
-  <div class="modal-content" style="max-width:450px;">
-    <div class="modal-header">
-      <span>🔌 Providers</span>
-      <button class="modal-close" id="providers-modal-close">&times;</button>
-    </div>
-    <div class="modal-body">
-      <div id="providers-list" style="margin-bottom:16px;"></div>
-      <button id="add-provider-btn" style="width:100%;padding:12px;font-size:15px;font-weight:600;background:#6b5bff;border:none;border-radius:6px;color:#fff;cursor:pointer;">➕ Add Provider</button>
-    </div>
-  </div>
-</div>
-
-<!-- Add Provider Modal -->
-<div id="add-provider-modal" class="modal" style="display:none;">
-  <div class="modal-content" style="max-width:420px;">
-    <div class="modal-header">
-      <span>➕ Add Provider</span>
-      <button class="modal-close" id="add-provider-close">&times;</button>
-    </div>
-    <div class="modal-body">
-      <div style="margin-bottom:12px;">
-        <label style="display:block;margin-bottom:6px;color:#aaa;font-size:12px;">Quick Presets</label>
-        <div id="provider-presets" style="display:flex;flex-wrap:wrap;gap:6px;">
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('groq')">Groq</button>
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('anthropic')">Claude</button>
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('openai')">OpenAI</button>
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('gemini')">Gemini</button>
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('openrouter')">OpenRouter</button>
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('deepseek')">DeepSeek</button>
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('mistral')">Mistral</button>
-          <button type="button" class="model-item" style="padding:5px 10px;font-size:12px;" onclick="applyProviderPreset('cohere')">Cohere</button>
-        </div>
-      </div>
-      <div style="margin-bottom:12px;">
-        <label style="display:block;margin-bottom:4px;color:#aaa;font-size:13px;">Provider Name</label>
-        <input type="text" id="add-provider-name" placeholder="e.g. groq, claude, openai, deepseek" style="width:100%;padding:10px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #444;box-sizing:border-box;" />
-      </div>
-      <div style="margin-bottom:12px;">
-        <label style="display:block;margin-bottom:4px;color:#aaa;font-size:13px;">API Type</label>
-        <select id="add-provider-type" onchange="toggleProviderFields()" style="width:100%;padding:10px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #444;box-sizing:border-box;">
-          <option value="openai_compatible">OpenAI Compatible (Groq, OpenRouter, DeepSeek, Together...)</option>
-          <option value="anthropic">Anthropic (Claude)</option>
-          <option value="openai">OpenAI</option>
-          <option value="gemini">Google Gemini</option>
-          <option value="mistral">Mistral</option>
-          <option value="cohere">Cohere</option>
-        </select>
-      </div>
-      <div id="add-provider-base-url-section" style="margin-bottom:12px;">
-        <label style="display:block;margin-bottom:4px;color:#aaa;font-size:13px;">Base URL</label>
-        <input type="text" id="add-provider-base-url" placeholder="e.g. https://api.groq.com/openai/v1" style="width:100%;padding:10px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #444;box-sizing:border-box;" />
-      </div>
-      <div style="margin-bottom:16px;">
-        <label style="display:block;margin-bottom:4px;color:#aaa;font-size:13px;">API Key</label>
-        <input type="password" id="add-provider-api-key" placeholder="API key" style="width:100%;padding:10px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #444;box-sizing:border-box;" />
-      </div>
-      <div id="add-provider-error" style="color:#ff5b5b;font-size:13px;margin-bottom:10px;min-height:20px;"></div>
-      <button id="add-provider-submit" style="width:100%;padding:12px;font-size:15px;font-weight:600;background:#6b5bff;border:none;border-radius:6px;color:#fff;cursor:pointer;">Add Provider</button>
-    </div>
-  </div>
-</div>
-
-<style>
-.stats-display { padding: 8px 12px; font-size: 11px; color: #666; border-top: 1px solid #333; margin-top: 8px; }
-.modal { position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:1000;display:flex;align-items:center;justify-content:center; }
-.modal-content { background:#2a2a2a;border-radius:12px;max-width:500px;width:90%;max-height:90vh;overflow:auto; }
-.modal-header { padding:16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #444; }
-.modal-close { background:none;border:none;color:#888;font-size:24px;cursor:pointer; }
-.modal-body { padding:16px; }
-.img-upload-area { text-align:center;padding:40px;border:2px dashed #555;border-radius:8px; }
-.upload-img-btn { padding:10px 20px;background:#4a4a4a;border:none;border-radius:6px;color:#fff;cursor:pointer; }
-#edit-actions select { width:100%;padding:8px;margin:8px 0;border-radius:6px;background:#333;color:#fff;border:1px solid #555; }
-#edit-params { margin:12px 0; }
-#edit-params input, #edit-params select { width:100%;padding:8px;margin:4px 0;border-radius:6px;background:#333;color:#fff;border:1px solid #555; }
-.edit-buttons { display:flex;gap:8px;margin-top:12px; }
-.edit-btn { flex:1;padding:10px;border:none;border-radius:6px;cursor:pointer;background:#4a4a4a;color:#fff; }
-.edit-btn.primary { background:#6b5bff; }
-.edit-btn:hover { opacity:0.9; }
-.model-item { display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;cursor:pointer;background:#1e1e1e;border:1px solid #333;transition:all 0.15s;color:#ccc;font-size:14px; }
-.model-item:hover { border-color:#6b5bff;background:#2a2a2a;color:#fff; }
-.model-item.active { border-color:#6b5bff;background:rgba(107,91,255,0.15);color:#fff; }
-.model-item .model-check { width:18px;text-align:center;font-size:14px;color:#6b5bff; }
-.model-item .model-name { flex:1; }
-.model-item .model-size { font-size:11px;color:#666; }
-</style>
-
-<!-- Approval Dialog -->
+<!-- Tool Approval Dialog -->
 <div id="approval-dialog" class="modal" style="display:none;z-index:2000;">
-  <div class="modal-content" style="max-width:500px;">
+  <div class="modal-content">
     <div class="modal-header">
-      <span>🔒 Tool Approval Required</span>
+      <span>Approval Required</span>
     </div>
     <div class="modal-body">
-      <div id="approval-tool-info" style="margin-bottom:16px;">
-        <div style="font-size:13px;color:#aaa;margin-bottom:4px;">Tool: <strong id="approval-tool-name" style="color:#fff;"></strong></div>
-        <div style="font-size:13px;color:#aaa;margin-bottom:4px;">Arguments:</div>
-        <pre id="approval-tool-args" style="background:#1e1e1e;padding:10px;border-radius:6px;font-size:12px;color:#ccc;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:0;"></pre>
+      <div class="field-group">
+        <div class="field-label">Tool</div>
+        <strong id="approval-tool-name" style="font-family:var(--font-mono);font-size:13px;"></strong>
       </div>
-      <div style="display:flex;gap:12px;">
-        <button id="approval-deny-btn" style="flex:1;padding:12px;font-size:15px;font-weight:600;background:#ff5b5b33;border:1px solid #ff5b5b;border-radius:6px;color:#ff5b5b;cursor:pointer;">Deny</button>
-        <button id="approval-approve-btn" style="flex:1;padding:12px;font-size:15px;font-weight:600;background:#81c99533;border:1px solid #81c995;border-radius:6px;color:#81c995;cursor:pointer;">Approve</button>
+      <div class="field-group">
+        <div class="field-label">Arguments</div>
+        <pre id="approval-tool-args" class="approval-pre"></pre>
+      </div>
+      <div class="inline-row">
+        <button type="button" class="btn danger" id="approval-deny-btn" style="flex:1;">Deny</button>
+        <button type="button" class="btn primary" id="approval-approve-btn" style="flex:1;">Approve</button>
       </div>
     </div>
   </div>
@@ -374,6 +443,6 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.7/marked.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
-<script src="/static/App.js?v=16"></script>
+<script src="/static/App.js?v=22"></script>
 </body>
 </html>

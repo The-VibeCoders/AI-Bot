@@ -1,0 +1,21 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DOREMON_HOST: "0.0.0.0"
+      DOREMON_PORT: "8000"
+      DOREMON_ENABLED_MODULES: "${DOREMON_ENABLED_MODULES:-chat,rag,web,pdf_gen,coding_agent}"
+      DOREMON_AUTH_REQUIRED: "${DOREMON_AUTH_REQUIRED:-false}"
+      DOREMON_LOG_FORMAT: "json"
+      DOREMON_ALLOWED_ORIGINS: "${DOREMON_ALLOWED_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000}"
+    volumes:
+      - ./data:/app/data
+      - ./chroma_db:/app/chroma_db
+      - ./uploads:/app/uploads
+      - ./images:/app/images
+      - ./pdfs:/app/pdfs
+    restart: unless-stopped

@@ -4,6 +4,9 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from app.core.logging_config import get_logger
+
+logger = get_logger("scraper")
 
 MAX_SCRAPE_BYTES = 512 * 1024  # 512 KB cap per page
 MAX_PAGE_CHARS = 2000
@@ -128,7 +131,7 @@ def fetch_page_text(url: str, max_chars: int = MAX_PAGE_CHARS) -> str:
 
 
 def get_web_context(query: str, max_results: int = 3) -> str:
-    print(f"\n   [WEB] Searching live internet for: '{query}'")
+    logger.info("Searching live internet for: '%s'", query)
     if not query or len(query.strip()) < 2:
         return ""
 

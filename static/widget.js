@@ -1,0 +1,133 @@
+/* Doremon Embeddable Website Chatbot Widget (Shadow DOM, zero dependencies)
+ * Usage: <script src="https://your-host/static/widget.js" data-key="pk_live_..."></script>
+ */
+(() => {
+  const script = document.currentScript;
+  if (!script) return;
+  const widgetKey = script.getAttribute("data-key");
+  if (!widgetKey) {
+    console.warn("[Doremon Widget] Missing data-key attribute.");
+    return;
+  }
+  const baseUrl = (script.getAttribute("data-api") || new URL(script.src).origin).replace(/\/+$/, "");
+
+  const host = document.createElement("div");
+  host.id = "doremon-widget-host";
+  document.body.appendChild(host);
+  const shadow = host.attachShadow({ mode: "open" });
+
+  let config = { name: "Assistant", greeting: "Hi! How can I help you today?", primary_color: "#6b5bff" };
+  let sessionId = null;
+
+  const style = document.createElement("style");
+  const container = document.createElement("div");
+
+  function safeColor(value) {
+    return /^#[0-9a-fA-F]{3,8}$/.test(value || "") ? value : "#6b5bff";
+  }
+
+  function render() {
+    const color = safeColor(config.primary_color);
+    style.textContent = `
+      * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+      .dw-bubble {
+        position: fixed; right: 20px; bottom: 20px; width: 56px; height: 56px;
+        border-radius: 50%; border: none; cursor: pointer; color: #fff;
+        background: ${color}; box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+        font-size: 24px; z-index: 2147483000; display: flex; align-items: center; justify-content: center;
+      }
+      .dw-panel {
+        position: fixed; right: 20px; bottom: 88px; width: 350px; max-width: calc(100vw - 32px);
+        height: 480px; max-height: calc(100vh - 120px); background: #14141d; color: #f3f4f6;
+        border: 1px solid #2d2d40; border-radius: 16px; display: none; flex-direction: column;
+        overflow: hidden; box-shadow: 0 18px 48px rgba(0,0,0,0.5); z-index: 2147483000;
+      }
+      .dw-panel.open { display: flex; }
+      .dw-head {
+        background: ${color}; color: #fff; padding: 14px 16px;
+        font-weight: 600; display: flex; justify-content: space-between; align-items: center;
+      }
+      .dw-close { background: none; border: none; color: #fff; font-size: 20px; cursor: pointer; }
+      .dw-msgs { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+      .dw-msg { max-width: 85%; padding: 8px 12px; border-radius: 12px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; }
+      .dw-msg.user { align-self: flex-end; background: ${color}; color: #fff; }
+      .dw-msg.bot { align-self: flex-start; background: #232333; color: #f3f4f6; }
+      .dw-form { display: flex; gap: 6px; padding: 10px; border-top: 1px solid #2d2d40; background: #101018; }
+      .dw-input {
+        flex: 1; border: 1px solid #303046; border-radius: 999px; background: #1c1c28;
+        color: #fff; padding: 8px 14px; font-size: 13px; outline: none;
+      }
+      .dw-send {
+        border: none; border-radius: 999px; background: ${color};
+        color: #fff; padding: 0 14px; font-weight: 600; cursor: pointer;
+      }
+    `;
+    container.innerHTML = `
+      <div class="dw-panel" id="dw-panel">
+        <div class="dw-head">
+          <span id="dw-title"></span>
+          <button class="dw-close" id="dw-close" aria-label="Close">&times;</button>
+        </div>
+        <div class="dw-msgs" id="dw-msgs"></div>
+        <form class="dw-form" id="dw-form">
+          <input class="dw-input" id="dw-input" placeholder="Type a message..." />
+          <button class="dw-send" type="submit">Send</button>
+        </form>
+      </div>
+      <button class="dw-bubble" id="dw-bubble" aria-label="Open chat">💬</button>
+    `;
+    shadow.appendChild(style);
+    shadow.appendChild(container);
+
+    shadow.getElementById("dw-title").textContent = config.name;
+    const msgs = shadow.getElementById("dw-msgs");
+    const panel = shadow.getElementById("dw-panel");
+
+    function addBubble(role, text) {
+      const el = document.createElement("div");
+      el.className = `dw-msg ${role}`;
+      el.textContent = text;
+      msgs.appendChild(el);
+      msgs.scrollTop = msgs.scrollHeight;
+      return el;
+    }
+
+    addBubble("bot", config.greeting);
+
+    shadow.getElementById("dw-bubble").onclick = () => panel.classList.toggle("open");
+    shadow.getElementById("dw-close").onclick = () => panel.classList.remove("open");
+    shadow.getElementById("dw-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const input = shadow.getElementById("dw-input");
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      addBubble("user", text);
+      const botEl = addBubble("bot", "...");
+      try {
+        const resp = await fetch(`${baseUrl}/v1/widget/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-API-Key": widgetKey },
+          body: JSON.stringify({ message: text, session_id: sessionId }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          botEl.textContent = data.detail || "Unable to respond right now.";
+          return;
+        }
+        sessionId = data.session_id || sessionId;
+        botEl.textContent = data.reply || "";
+      } catch (_) {
+        botEl.textContent = "Connection error.";
+      }
+    };
+  }
+
+  fetch(`${baseUrl}/v1/widget/config`, { headers: { "X-API-Key": widgetKey } })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (data) config = { ...config, ...data };
+      render();
+    })
+    .catch(() => render());
+})();

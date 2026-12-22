@@ -1,0 +1,17 @@
+.git
+.venv
+venv
+__pycache__
+*.py[cod]
+.env
+.secret_key
+provider_keys.json
+data/
+sessions/
+projects/
+chroma_db/
+uploads/
+images/
+pdfs/
+static/thumbnails/
+tests/

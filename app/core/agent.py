@@ -38,6 +38,7 @@ from app.services.scraper_service import fetch_page_text, get_web_context
 from app.utils.search_intent import is_explicit_web_search, should_auto_search
 from app.utils.image_intent import extract_image_prompt
 from app.core.providers.manager import ProviderManager
+from app.core.providers.model_router import AUTO_MODEL_ID, ModelRouter, estimate_tokens
 from app.core.providers.base import ProviderError, CONTEXT_LENGTH_EXCEEDED, sanitize_error
 from app.core.security import is_valid_session_id, resolve_within
 from app.personalities.registry import PersonalityRegistry
@@ -91,9 +92,11 @@ class LocalDoremonMaster:
         self.bot_name = "Doremon"
         self._db = None
         self._img_service = None
+        self._init_lock = threading.Lock()
         self.store = SQLiteStore(db_path=db_path)
         self.store.migrate_from_json(SESSIONS_DIR, PROJECTS_DIR)
         self.provider_manager = ProviderManager()
+        self.model_router = ModelRouter(db_path=db_path)
         self.pending_approvals = {}
         self._approval_lock = threading.Lock()
         self._model_cache = None
@@ -112,11 +115,13 @@ class LocalDoremonMaster:
     @property
     def db(self):
         if self._db is None:
-            if not is_module_enabled("rag"):
-                self._db = _NullMemoryDB()
-            else:
-                from app.core.database import ChromaMemoryDB
-                self._db = ChromaMemoryDB()
+            with self._init_lock:
+                if self._db is None:
+                    if not is_module_enabled("rag"):
+                        self._db = _NullMemoryDB()
+                    else:
+                        from app.core.database import ChromaMemoryDB
+                        self._db = ChromaMemoryDB()
         return self._db
 
     @db.setter
@@ -126,10 +131,12 @@ class LocalDoremonMaster:
     @property
     def img_service(self):
         if self._img_service is None:
-            if not is_module_enabled("images"):
-                raise RuntimeError("Module 'images' is disabled in this package.")
-            from app.services.image_service import ImageService
-            self._img_service = ImageService()
+            with self._init_lock:
+                if self._img_service is None:
+                    if not is_module_enabled("images"):
+                        raise RuntimeError("Module 'images' is disabled in this package.")
+                    from app.services.image_service import ImageService
+                    self._img_service = ImageService()
         return self._img_service
 
     @img_service.setter
@@ -142,7 +149,7 @@ class LocalDoremonMaster:
             self.users_state[user_id] = {
                 "sessions": {new_session_id: {"messages": [], "attachments": [], "summary": ""}},
                 "active_session": new_session_id,
-                "model": "llama3.2",
+                "model": AUTO_MODEL_ID,
                 "personality": "standard",
                 "work_dir": "",
                 "undo_point": None
@@ -359,6 +366,13 @@ class LocalDoremonMaster:
             return False
         state = self._get_user_state(user_id)
         state["sessions"].pop(session_id, None)
+        if state.get("active_session") == session_id:
+            if state["sessions"]:
+                state["active_session"] = next(iter(state["sessions"]))
+            else:
+                fresh_id = uuid.uuid4().hex
+                state["sessions"][fresh_id] = {"messages": [], "attachments": [], "summary": ""}
+                state["active_session"] = fresh_id
         store = getattr(self, "store", None)
         if store:
             return store.delete_session(user_id, session_id)
@@ -380,7 +394,7 @@ class LocalDoremonMaster:
         if not memory and not summary and not force:
             return
 
-        title = next((msg["content"][:30] + "..." for msg in memory if msg["role"] == "user"), "New Chat")
+        title = session_data.get("custom_title") or next((msg["content"][:30] + "..." for msg in memory if msg["role"] == "user"), "New Chat")
         store = getattr(self, "store", None)
         if store:
             store.save_session(
@@ -414,6 +428,7 @@ class LocalDoremonMaster:
                     "messages": data.get("messages", []),
                     "attachments": data.get("attachments", []),
                     "summary": data.get("summary", ""),
+                    "custom_title": data.get("title") if data.get("title") and data.get("title") != "New Chat" else None,
                 }
                 return True
             return False
@@ -427,6 +442,7 @@ class LocalDoremonMaster:
                     "messages": data.get("messages", []),
                     "attachments": data.get("attachments", []),
                     "summary": data.get("summary", ""),
+                    "custom_title": data.get("title") if data.get("title") and data.get("title") != "New Chat" else None,
                 }
                 return True
         return False
@@ -440,6 +456,20 @@ class LocalDoremonMaster:
         state["sessions"][sid]["attachments"].append(attachment)
         self.save_session(user_id, sid)
         return attachment
+
+    def rename_session(self, user_id: str, session_id: str, title: str) -> bool:
+        if not is_valid_session_id(session_id):
+            return False
+        clean = (title or "").strip()[:120]
+        if not clean:
+            return False
+        state = self._get_user_state(user_id)
+        if session_id in state["sessions"]:
+            state["sessions"][session_id]["custom_title"] = clean
+        store = getattr(self, "store", None)
+        if store:
+            return store.rename_session(user_id, session_id, clean)
+        return False
 
     def new_session(self, user_id: str, session_id: str = None):
         state = self._get_user_state(user_id)
@@ -485,6 +515,39 @@ class LocalDoremonMaster:
         self._model_cache = models
         self._model_cache_time = now
         return models
+
+    def get_model_statuses(self, force_refresh: bool = False) -> list[dict]:
+        router = getattr(self, "model_router", None)
+        if router is None:
+            return []
+        return router.get_all_statuses(self.get_available_models(force_refresh=force_refresh))
+
+    def _select_model_for_turn(
+        self,
+        requested_model: str,
+        needed_tokens: int = 512,
+        requires_vision: bool = False,
+        requires_tools: bool = False,
+        exclude: set[str] | None = None,
+    ) -> tuple[str | None, dict | None]:
+        router = getattr(self, "model_router", None)
+        available = self.get_available_models()
+        if requested_model and requested_model != AUTO_MODEL_ID:
+            if not exclude or requested_model not in exclude:
+                return requested_model, None
+        if not available or router is None:
+            return (requested_model if requested_model != AUTO_MODEL_ID else None), None
+        picked = router.select_best(
+            candidates=available,
+            needed_tokens=needed_tokens,
+            requires_vision=requires_vision,
+            requires_tools=requires_tools,
+            provider_manager=self.provider_manager,
+            exclude=exclude,
+        )
+        if picked:
+            return picked["model_id"], picked
+        return None, None
 
     def _parse_legacy_tool_args(self, args_str: str) -> dict:
         """Parse keyword arguments supporting quotes, escapes, and nested punctuation."""
@@ -957,7 +1020,8 @@ class LocalDoremonMaster:
                         yield json.dumps({"type": "image", "filename": filename, "prompt": img_prompt})
                     stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": msg}])
                     if len(stm) > STM_WINDOW:
-                        del stm[:-STM_WINDOW]
+                        sess_entry = state["sessions"].setdefault(sid, {"messages": stm, "attachments": [], "summary": ""})
+                        sess_entry["summary"] = compress_session_summary("", stm[:-STM_WINDOW])
                     self.save_session(user_id, sid)
                 except Exception as e:
                     yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
@@ -966,8 +1030,30 @@ class LocalDoremonMaster:
         personality = self.get_active_personality(user_id)
         work_dir = state.get("work_dir", "")
 
+        est_needed = estimate_tokens(raw_user_msg or user_msg) + 512
+        requires_tools = getattr(personality, "id", "") == "coding_agent"
+        attempted_models: set[str] = set()
+        active_model = model
+        routed_from_auto = (model == AUTO_MODEL_ID)
+
+        if routed_from_auto:
+            picked_id, picked_info = self._select_model_for_turn(
+                AUTO_MODEL_ID,
+                needed_tokens=est_needed,
+                requires_tools=requires_tools,
+            )
+            if not picked_id:
+                yield json.dumps({"token": "[ERROR] No available models found. Add a cloud provider or start Ollama."})
+                return
+            active_model = picked_id
+            yield json.dumps({
+                "type": "model_status",
+                "model": active_model,
+                "reason": f"auto ({picked_info['status']['remaining_tokens']} tokens left)" if picked_info else "auto",
+            })
+
         try:
-            provider = self.provider_manager.get_provider(model)
+            provider = self.provider_manager.get_provider(active_model)
         except Exception as e:
             yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
             return
@@ -1003,7 +1089,8 @@ class LocalDoremonMaster:
             yield json.dumps({"token": notice})
             stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": notice}])
             if len(stm) > STM_WINDOW:
-                del stm[:-STM_WINDOW]
+                sess_entry = state["sessions"].setdefault(sid, {"messages": stm, "attachments": [], "summary": ""})
+                sess_entry["summary"] = compress_session_summary("", stm[:-STM_WINDOW])
             self.save_session(user_id, sid)
             return
 
@@ -1017,7 +1104,11 @@ class LocalDoremonMaster:
             facts_block = "\n".join(f"- {f['content']}" for f in facts[:20])
             context_parts.append(f"[Pinned User Facts]\n{facts_block}")
 
-        session_summary = state.get("sessions", {}).get(sid, {}).get("summary", "")
+        sess_entry = state.get("sessions", {}).get(sid, {})
+        ctx_limit = max(1, int(sess_entry.get("context_window") or STM_WINDOW))
+        prompt_history = stm[-ctx_limit:] if ctx_limit > 0 else []
+        older_history = stm[:-ctx_limit] if len(stm) > ctx_limit else []
+        session_summary = compress_session_summary("", older_history) if older_history else sess_entry.get("summary", "")
         if session_summary:
             context_parts.append(f"[Earlier Conversation Summary]\n{session_summary}")
 
@@ -1061,7 +1152,12 @@ class LocalDoremonMaster:
         # Build personality-aware system prompt
         sys_template = personality.system_prompt
         sys_prompt = sys_template.replace("{context}", past_context).replace("{work_dir}", work_dir or "(not set)")
-        active_context = [{"role": "system", "content": sys_prompt}] + stm + [{"role": "user", "content": user_msg}]
+        active_context = [{"role": "system", "content": sys_prompt}] + prompt_history + [{"role": "user", "content": user_msg}]
+
+        router = getattr(self, "model_router", None)
+        prompt_token_est = sum(estimate_tokens(m.get("content", "")) for m in active_context)
+        requires_vision = bool(media_items)
+        max_failovers = 3
 
         try:
             full_response = ""
@@ -1077,21 +1173,71 @@ class LocalDoremonMaster:
 
                 ans_chunks = []
                 call_media = media_items if tool_loop_count == 1 and media_items else None
-                stream_kwargs = {"messages": active_context, "stream": True, "media": call_media}
-                if getattr(provider, "supports_native_tools", False):
-                    call_tools = getattr(personality, "tools", None) or None
-                    if call_tools:
-                        stream_kwargs["tools"] = call_tools
-                stream = provider.chat_stream(**stream_kwargs)
-                for chunk in stream:
-                    if self._check_cancelled(sid):
-                        was_cancelled = True
-                        yield json.dumps({"token": "\n\n[Response cancelled by user]"})
+                emitted_visible = False
+                failover_attempts = 0
+
+                while True:
+                    stream_kwargs = {"messages": active_context, "stream": True, "media": call_media}
+                    if getattr(provider, "supports_native_tools", False):
+                        call_tools = getattr(personality, "tools", None) or None
+                        if call_tools:
+                            stream_kwargs["tools"] = call_tools
+                    t0 = time.monotonic()
+                    try:
+                        stream = provider.chat_stream(**stream_kwargs)
+                        for chunk in stream:
+                            if self._check_cancelled(sid):
+                                was_cancelled = True
+                                yield json.dumps({"token": "\n\n[Response cancelled by user]"})
+                                break
+                            ans_chunks.append(chunk)
+                            # Do not leak synthetic native tool_call JSON blocks as visible user tokens
+                            if not chunk.lstrip().startswith("```tool_call"):
+                                emitted_visible = True
+                                yield json.dumps({"token": chunk})
+                        latency_ms = (time.monotonic() - t0) * 1000.0
+                        if router is not None and not was_cancelled:
+                            hdrs = getattr(provider, "last_rate_limit_headers", None)
+                            if hdrs:
+                                router.record_rate_limit_headers(active_model, hdrs)
+                            comp_est = estimate_tokens("".join(ans_chunks))
+                            router.record_success(
+                                active_model,
+                                prompt_tokens=prompt_token_est,
+                                completion_tokens=comp_est,
+                                latency_ms=latency_ms,
+                            )
                         break
-                    ans_chunks.append(chunk)
-                    # Do not leak synthetic native tool_call JSON blocks as visible user tokens
-                    if not chunk.lstrip().startswith("```tool_call"):
-                        yield json.dumps({"token": chunk})
+                    except ProviderError as err:
+                        if err.code == CONTEXT_LENGTH_EXCEEDED:
+                            raise
+                        if router is not None:
+                            router.record_failure(active_model, err.code, str(err))
+                        attempted_models.add(active_model)
+
+                        # Fail over only before emitting any visible token
+                        if emitted_visible or failover_attempts >= max_failovers:
+                            raise
+                        fallback_id, fallback_info = self._select_model_for_turn(
+                            AUTO_MODEL_ID,
+                            needed_tokens=prompt_token_est + 256,
+                            requires_vision=requires_vision,
+                            requires_tools=requires_tools,
+                            exclude=attempted_models,
+                        )
+                        if not fallback_id:
+                            raise
+                        prev_model = active_model
+                        active_model = fallback_id
+                        provider = self.provider_manager.get_provider(active_model)
+                        ans_chunks = []
+                        failover_attempts += 1
+                        yield json.dumps({
+                            "type": "model_status",
+                            "model": active_model,
+                            "reason": f"failover from {prev_model} ({err.code})",
+                            "remaining_tokens": fallback_info["status"]["remaining_tokens"] if fallback_info else None,
+                        })
 
                 response_text = "".join(ans_chunks).strip()
                 visible_text = strip_tool_call_blocks(response_text)
@@ -1163,11 +1309,9 @@ class LocalDoremonMaster:
                     self.add_fact(user_id, explicit_fact)
 
                 stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": clean_reply}])
+                sess_entry = state["sessions"].setdefault(sid, {"messages": stm, "attachments": [], "summary": ""})
                 if len(stm) > STM_WINDOW:
-                    dropped = stm[:-STM_WINDOW]
-                    del stm[:-STM_WINDOW]
-                    sess_entry = state["sessions"].setdefault(sid, {"messages": stm, "attachments": [], "summary": ""})
-                    sess_entry["summary"] = compress_session_summary(sess_entry.get("summary", ""), dropped)
+                    sess_entry["summary"] = compress_session_summary("", stm[:-STM_WINDOW])
                 self.save_session(user_id, sid)
                 if should_embed_chat_turn(raw_user_msg):
                     self.db.remember("user", user_msg, user_id=user_id, session_id=sid, precomputed_vector=user_vec)
@@ -1176,10 +1320,12 @@ class LocalDoremonMaster:
 
         except ProviderError as e:
             if e.code == CONTEXT_LENGTH_EXCEEDED and len(stm) > 2:
-                yield json.dumps({"token": f"\n\n[SYSTEM] Context too long. Trimming oldest messages and retrying..."})
-                del stm[:max(1, len(stm) - 2)]
+                yield json.dumps({"token": "\n\n[SYSTEM] Context too long. Reducing prompt window for the next retry without deleting saved chat history..."})
+                sess_entry = state["sessions"].setdefault(sid, {"messages": stm, "attachments": [], "summary": ""})
+                sess_entry["context_window"] = 2
+                sess_entry["summary"] = compress_session_summary("", stm[:-2])
                 self.save_session(user_id, sid)
-                yield json.dumps({"token": f"\n[SYSTEM] Please resend your message. Context was trimmed to fit."})
+                yield json.dumps({"token": "\n[SYSTEM] Please resend your message. Older messages remain saved in this chat."})
             else:
                 yield json.dumps({"token": f"\n{sanitize_error(str(e))}"})
         except Exception as e:
@@ -1209,3 +1355,6 @@ class LocalDoremonMaster:
         store = getattr(self, "store", None)
         if store is not None:
             store.close()
+        router = getattr(self, "model_router", None)
+        if router is not None:
+            router.close()

@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_format: str = "text"
     enabled_modules: str = "all"
+    auth_required: bool = False
+    rate_limit_rpm: int = 60
 
     max_hot_memories: int = 500
     stm_window: int = 6
@@ -68,3 +70,5 @@ HOST = settings.host
 PORT = settings.port
 ALLOWED_ORIGINS = settings.parsed_allowed_origins
 ENABLED_MODULES = settings.enabled_modules
+AUTH_REQUIRED = settings.auth_required
+RATE_LIMIT_RPM = settings.rate_limit_rpm

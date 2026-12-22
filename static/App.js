@@ -33,7 +33,14 @@ const API = {
   async getSessions() { return apiFetch('/sessions'); },
   async loadSession(id) { return apiFetch(`/sessions/${id}`, {method:'POST'}); },
   async newSession() { return apiFetch('/sessions/new', {method:'POST'}); },
-  async clearContext() { return apiFetch('/memory/context', {method:'DELETE'}); },
+  async deleteSession(id) { return apiFetch(`/sessions/${encodeURIComponent(id)}`, {method:'DELETE'}); },
+  async renameSession(id, title) {
+    return apiFetch(`/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({title})
+    });
+  },
   async getMemories() { return apiFetch('/memory/recent?limit=10'); },
   async draw(prompt, seed) {
     return apiFetch('/draw', {
@@ -74,7 +81,6 @@ const API = {
   async removeProvider(name) {
     return apiFetch(`/providers/remove?name=${encodeURIComponent(name)}`, {method:'POST'});
   },
-  async ollamaCloudModels() { return apiFetch('/ollama-cloud-models'); },
   async pullModel(modelId) {
     return apiFetch(`/models/pull?model_id=${encodeURIComponent(modelId)}`, {method:'POST'});
   },
@@ -133,7 +139,6 @@ const sendBtn = document.getElementById('send-btn');
 const historyList = document.getElementById('history-list');
 const toast = document.getElementById('toast');
 const fileInput = document.getElementById('file-input');
-const uploadBtnTool = document.getElementById('upload-btn-tool');
 const uploadProgress = document.getElementById('upload-progress');
 const uploadBar = document.getElementById('upload-bar');
 const uploadResult = document.getElementById('upload-result');
@@ -159,11 +164,10 @@ async function loadPersonalities() {
     (data.personalities || []).forEach(p => {
       const item = document.createElement('div');
       item.className = `personality-item ${p.id === currentPersonalityId ? 'active' : ''}`;
+      item.title = p.description || p.name;
       item.innerHTML = `
-        <span class="personality-icon">${p.icon}</span>
         <div class="personality-info">
-          <div class="personality-name">${p.name}</div>
-          <div class="personality-desc">${p.description}</div>
+          <div class="personality-name">${p.id === 'coding_agent' ? 'Coding' : p.name}</div>
         </div>
       `;
       item.dataset.id = p.id;
@@ -181,7 +185,9 @@ async function switchPersonality(id) {
     await API.switchPersonality(id);
     currentPersonalityId = id;
     document.querySelectorAll('.personality-item').forEach(el => el.classList.toggle('active', el.dataset.id === id));
-    showToast(`Switched to ${id} personality`);
+    const hLabel = document.getElementById('header-mode-label');
+    if (hLabel) hLabel.textContent = id === 'coding_agent' ? 'Coding Agent' : 'Standard';
+    showToast(`Mode: ${id === 'coding_agent' ? 'Coding Agent' : 'Standard'}`);
     updatePersonalitySidebarUI();
   } catch(e) {
     showToast('Failed to switch personality: ' + e.message);
@@ -193,17 +199,16 @@ function updatePersonalitySidebarUI() {
   if (currentPersonalityId === 'coding_agent') {
     container.innerHTML = `
 <div class="sidebar-section">
-  <div class="section-label">Recent Projects</div>
-  <div id="project-list" style="padding:0 12px 4px;"></div>
-  <div class="section-label">Working Directory</div>
-  <div style="padding:4px 12px 12px;">
-    <input type="text" id="work-dir-input" placeholder="C:\\Path\\To\\Project" style="width:100%;padding:8px;border-radius:6px;background:#1e1e1e;color:#fff;border:1px solid #333;font-size:12px;box-sizing:border-box;" />
-    <button id="set-work-dir-btn" class="tool-btn" style="justify-content:center;margin-top:6px;padding:6px;">Set Directory</button>
-    <div id="work-dir-status" style="font-size:11px;color:#888;margin-top:4px;"></div>
+  <div class="section-label">Workspace</div>
+  <div id="project-list"></div>
+  <div class="work-dir-input-row" style="margin-top:6px;">
+    <input type="text" id="work-dir-input" class="input" placeholder="/path/to/project" style="font-family:var(--font-mono);font-size:11.5px;padding:6px 8px;" />
+    <button type="button" id="set-work-dir-btn" class="tool-btn compact">Set Directory</button>
+    <div id="work-dir-status" class="work-dir-status"></div>
   </div>
-  <div style="display:flex;gap:6px;padding:0 12px 12px;">
-    <button id="git-undo-btn" class="tool-btn" style="flex:1;justify-content:center;padding:6px;font-size:12px;" title="Undo last commit">↩ Undo</button>
-    <button id="git-redo-btn" class="tool-btn" style="flex:1;justify-content:center;padding:6px;font-size:12px;" title="Redo undone commit">↪ Redo</button>
+  <div class="git-row">
+    <button type="button" id="git-undo-btn" class="tool-btn compact" title="Undo last commit">Undo</button>
+    <button type="button" id="git-redo-btn" class="tool-btn compact" title="Redo undone commit">Redo</button>
   </div>
 </div>`;
     container.style.display = 'block';
@@ -247,7 +252,7 @@ function updatePersonalitySidebarUI() {
           const data = await API.gitUndo();
           showToast(data.message || 'Undo completed');
         } catch(e) { showToast('Undo failed: ' + e.message); }
-        undoBtn.textContent = '↩ Undo';
+        undoBtn.textContent = 'Undo';
         undoBtn.disabled = false;
       };
       if (redoBtn) redoBtn.onclick = async () => {
@@ -257,7 +262,7 @@ function updatePersonalitySidebarUI() {
           const data = await API.gitRedo();
           showToast(data.message || 'Redo completed');
         } catch(e) { showToast('Redo failed: ' + e.message); }
-        redoBtn.textContent = '↪ Redo';
+        redoBtn.textContent = 'Redo';
         redoBtn.disabled = false;
       };
     }, 0);
@@ -377,28 +382,154 @@ async function loadModels() {
   }
 }
 
+let activeHistoryPopover = null;
+
+function closeHistoryPopover() {
+  if (activeHistoryPopover) {
+    activeHistoryPopover.popover.remove();
+    activeHistoryPopover.trigger?.setAttribute('aria-expanded', 'false');
+    activeHistoryPopover = null;
+  }
+}
+
+document.addEventListener('click', (e) => {
+  if (activeHistoryPopover && !activeHistoryPopover.popover.contains(e.target) && e.target !== activeHistoryPopover.trigger && !activeHistoryPopover.trigger?.contains(e.target)) {
+    closeHistoryPopover();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeHistoryPopover();
+});
+
+function openHistoryMenu(trigger, sess) {
+  const alreadyOpen = activeHistoryPopover && activeHistoryPopover.trigger === trigger;
+  closeHistoryPopover();
+  if (alreadyOpen) return;
+
+  const popover = document.createElement('div');
+  popover.className = 'history-popover';
+  popover.setAttribute('role', 'menu');
+
+  const renameBtn = document.createElement('button');
+  renameBtn.type = 'button';
+  renameBtn.className = 'history-popover-item';
+  renameBtn.setAttribute('role', 'menuitem');
+  renameBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg><span>Rename</span>';
+  renameBtn.onclick = async (e) => {
+    e.stopPropagation();
+    closeHistoryPopover();
+    const next = prompt('Rename chat:', sess.title || '');
+    if (!next || !next.trim() || next.trim() === sess.title) return;
+    try {
+      await API.renameSession(sess.id, next.trim());
+      await refreshSessions();
+      showToast('Chat renamed');
+    } catch (err) {
+      showToast('Rename failed: ' + err.message);
+    }
+  };
+  popover.appendChild(renameBtn);
+
+  const delBtn = document.createElement('button');
+  delBtn.type = 'button';
+  delBtn.className = 'history-popover-item danger';
+  delBtn.setAttribute('role', 'menuitem');
+  delBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg><span>Delete chat</span>';
+  delBtn.onclick = async (e) => {
+    e.stopPropagation();
+    closeHistoryPopover();
+    if (!confirm(`Delete "${sess.title || 'this chat'}"?`)) return;
+    try {
+      const wasActive = sess.id === currentSessionId;
+      await API.deleteSession(sess.id);
+      if (wasActive) {
+        chatWindow.querySelectorAll('.msg').forEach(el => el.remove());
+        welcome?.classList.remove('hidden');
+        pendingAttachments = [];
+        renderPendingAttachments();
+      }
+      await refreshSessions();
+      if (wasActive && currentSessionId && currentSessionId !== sess.id) {
+        // Load replacement session if backend selected an existing one
+        const loaded = await API.loadSession(currentSessionId);
+        if (loaded.messages && loaded.messages.length) {
+          await switchSession(currentSessionId);
+        }
+      }
+      showToast('Chat deleted');
+    } catch (err) {
+      showToast('Failed to delete chat: ' + err.message);
+    }
+  };
+  popover.appendChild(delBtn);
+
+  document.body.appendChild(popover);
+  const rect = trigger.getBoundingClientRect();
+  const popRect = popover.getBoundingClientRect();
+  const left = Math.min(rect.left, window.innerWidth - popRect.width - 8);
+  const top = rect.bottom + popRect.height + 8 > window.innerHeight ? rect.top - popRect.height - 4 : rect.bottom + 4;
+  popover.style.left = `${Math.max(8, left)}px`;
+  popover.style.top = `${Math.max(8, top)}px`;
+
+  trigger.setAttribute('aria-expanded', 'true');
+  activeHistoryPopover = { popover, trigger };
+}
+
+let cachedSessions = [];
+
+function renderSessionRows(sessions) {
+  const query = (document.getElementById('thread-search-input')?.value || '').trim().toLowerCase();
+  const filtered = query
+    ? sessions.filter(s => (s.title || '').toLowerCase().includes(query))
+    : sessions;
+  historyList.innerHTML = '';
+
+  if (!filtered.length) {
+    historyList.innerHTML = `<div style="padding:12px; color:var(--text-muted); font-size:12px;">${query ? 'No matching chats' : 'No chats yet'}</div>`;
+    return;
+  }
+
+  filtered.forEach(sess => {
+    const row = document.createElement('div');
+    row.className = `history-item-row ${sess.id === currentSessionId ? 'active' : ''}`;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'history-item';
+    const title = document.createElement('span');
+    title.className = 'history-item-title';
+    title.textContent = sess.title || 'New chat';
+    btn.appendChild(title);
+    btn.onclick = () => switchSession(sess.id);
+
+    const menuBtn = document.createElement('button');
+    menuBtn.type = 'button';
+    menuBtn.className = 'history-menu-btn';
+    menuBtn.title = 'Chat options';
+    menuBtn.setAttribute('aria-label', 'Chat options');
+    menuBtn.setAttribute('aria-haspopup', 'menu');
+    menuBtn.setAttribute('aria-expanded', 'false');
+    menuBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
+    menuBtn.onclick = (e) => {
+      e.stopPropagation();
+      openHistoryMenu(menuBtn, sess);
+    };
+
+    row.appendChild(btn);
+    row.appendChild(menuBtn);
+    historyList.appendChild(row);
+  });
+}
+
+document.getElementById('thread-search-input')?.addEventListener('input', () => renderSessionRows(cachedSessions));
+
 async function refreshSessions() {
   try {
+    closeHistoryPopover();
     const data = await API.getSessions();
     currentSessionId = data.active_id || null;
-    historyList.innerHTML = '';
-    
-    if (!data.sessions || data.sessions.length === 0) {
-      historyList.innerHTML = '<div style="padding:12px; color:var(--text-muted); font-size:12px;">No chats yet</div>';
-      return;
-    }
-    
-    data.sessions.forEach(sess => {
-      const btn = document.createElement('button');
-      btn.className = `history-item ${sess.id === currentSessionId ? 'active' : ''}`;
-      btn.innerHTML = `
-        <span class="history-item-icon">💬</span>
-        <span class="history-item-title">${sess.title}</span>
-        <span class="history-item-date">${new Date(sess.timestamp * 1000).toLocaleDateString()}</span>
-      `;
-      btn.onclick = () => switchSession(sess.id);
-      historyList.appendChild(btn);
-    });
+    cachedSessions = data.sessions || [];
+    renderSessionRows(cachedSessions);
   } catch(e) {
     console.error('Failed to refresh sessions:', e);
   }
@@ -652,6 +783,11 @@ async function sendMessage() {
           botBubble.setAttribute('data-raw', raw);
           const cleanDisplay = raw.replace(/```tool_call[\s\S]*?```/gi, '').replace(/\[\[TOOL_CALL:[\s\S]*?\]\]/g, '').trim();
           botBubble.textContent = cleanDisplay;
+        } else if (d.type === 'model_status' && d.model) {
+          showToast(`Model: ${d.model} (${d.reason || 'auto'})`);
+          if (activeModelLabel && d.reason && d.reason.startsWith('failover')) {
+            activeModelLabel.title = `Active failover: ${d.model}`;
+          }
         } else if (d.type === 'tool_status') {
           if (d.status === 'running') {
             showToast(`Running tool: ${d.tool}`);
@@ -726,9 +862,11 @@ async function createNewChat() {
   try {
     const data = await API.newSession();
     currentSessionId = data.id;
-    chatWindow.innerHTML = '';
-    welcome.classList.remove('hidden');
+    chatWindow.querySelectorAll('.msg').forEach(el => el.remove());
+    welcome?.classList.remove('hidden');
     chatHistory = [];
+    pendingAttachments = [];
+    renderPendingAttachments();
     refreshSessions();
   } catch(e) {
     showToast('Failed to create new chat');
@@ -739,14 +877,20 @@ async function switchSession(id) {
   try {
     const data = await API.loadSession(id);
     currentSessionId = id;
-    chatWindow.innerHTML = '';
-    welcome.classList.add('hidden');
-    if (data.messages && data.messages.length > 0) {
+    chatWindow.querySelectorAll('.msg').forEach(el => el.remove());
+    const hasMessages = data.messages && data.messages.length > 0;
+    const hasAttachments = data.attachments && data.attachments.length > 0;
+    if (hasMessages || hasAttachments) {
+      welcome?.classList.add('hidden');
+    } else {
+      welcome?.classList.remove('hidden');
+    }
+    if (hasMessages) {
       data.messages.forEach(m => {
         addMessage(m.role || 'user', m.content || m);
       });
     }
-    if (data.attachments && data.attachments.length > 0) {
+    if (hasAttachments) {
       data.attachments.forEach(att => {
         addAttachmentMessage(att);
       });
@@ -1001,13 +1145,6 @@ document.getElementById('draw-btn').onclick = async () => {
   }
 };
 
-document.getElementById('clear-btn').onclick = async () => {
-  setAttachMenuOpen(false);
-  setImageGenMode(false);
-  await createNewChat();
-  showToast('Started new chat');
-};
-
 document.getElementById('upload-btn').onclick = () => {
   setAttachMenuOpen(false);
   fileInput.click();
@@ -1051,41 +1188,17 @@ fileInput.onchange = async () => {
   }, 2000);
 };
 
-// Hide the upload button in sidebar tools since it's now in main area
-document.getElementById('upload-btn-tool').style.display = 'none';
-
-document.getElementById('wipe-btn').onclick = async () => {
-  if (!confirm('Wipe all memory? This cannot be undone.')) return;
-  
+document.getElementById('wipe-btn')?.addEventListener('click', async () => {
+  if (!confirm('Wipe all vector memory? Pinned facts are kept. This cannot be undone.')) return;
   try {
     await API.wipe();
-    chatWindow.innerHTML = '';
-    welcome.classList.remove('hidden');
-    showToast('Memory wiped');
+    showToast('Vector memory wiped');
     refreshStats();
+    loadVectorsList();
   } catch(e) {
     showToast('Failed to wipe memory');
   }
-};
-
-document.getElementById('view-mem-btn').onclick = async () => {
-  try {
-    const data = await API.getMemories();
-    if (!data.memories || data.memories.length === 0) {
-      showToast('No memories found');
-      return;
-    }
-    
-    let text = '🧠 Recent Memories:\n\n';
-    data.memories.forEach(m => {
-      text += `[${m.role}] ${m.content.substring(0, 100)}...\n\n`;
-    });
-    
-    addMessage('bot', text);
-  } catch(e) {
-    showToast('Failed to load memories');
-  }
-};
+});
 
 // Stop handling is unified inside sendBtn / stopStreaming() above
 
@@ -1124,131 +1237,193 @@ document.getElementById('approval-deny-btn').onclick = async () => {
   }
 };
 
-// ── Model & Provider Modals ─────────────────────────────────────
-
-function showModelModal() {
-  document.getElementById('model-modal').style.display = 'flex';
-}
-
-function closeModelModal() {
-  document.getElementById('model-modal').style.display = 'none';
-}
-
-document.getElementById('model-modal-close').onclick = closeModelModal;
-document.getElementById('model-modal').onclick = (e) => {
-  if (e.target === e.currentTarget) closeModelModal();
+// ── Unified Settings Modal (Models | Providers | System) ─────────
+const settingsModal = document.getElementById('settings-modal');
+const setTabs = {
+  models: [document.getElementById('set-tab-models'), document.getElementById('set-panel-models')],
+  providers: [document.getElementById('set-tab-providers'), document.getElementById('set-panel-providers')],
+  system: [document.getElementById('set-tab-system'), document.getElementById('set-panel-system')],
 };
 
-function populateModelList(models, current, cloud, local, ollamaCloud = []) {
+function switchSettingsTab(tab) {
+  Object.entries(setTabs).forEach(([k, [btn, panel]]) => {
+    btn?.classList.toggle('active', k === tab);
+    if (panel) panel.style.display = k === tab ? 'block' : 'none';
+  });
+  if (tab === 'models') loadAndShowModels();
+  if (tab === 'providers') refreshProvidersList();
+  if (tab === 'system') loadSystemStatusPanel();
+}
+
+function showSettingsModal(tab = 'models') {
+  settingsModal.style.display = 'flex';
+  switchSettingsTab(tab);
+}
+function closeSettingsModal() { settingsModal.style.display = 'none'; }
+function showModelModal() { showSettingsModal('models'); }
+function closeModelModal() { closeSettingsModal(); }
+function showProvidersModal() { showSettingsModal('providers'); }
+function closeProvidersModal() { closeSettingsModal(); }
+
+document.getElementById('settings-btn')?.addEventListener('click', () => showSettingsModal('models'));
+document.getElementById('model-pill-btn')?.addEventListener('click', () => showSettingsModal('models'));
+document.getElementById('settings-modal-close')?.addEventListener('click', closeSettingsModal);
+settingsModal?.addEventListener('click', (e) => { if (e.target === settingsModal) closeSettingsModal(); });
+Object.entries(setTabs).forEach(([k, [btn]]) => btn?.addEventListener('click', () => switchSettingsTab(k)));
+
+async function loadAndShowModels() {
+  const list = document.getElementById('model-modal-list');
+  if (list) list.innerHTML = '<div class="empty-note">Loading models...</div>';
+  try {
+    const data = await API.models();
+    populateModelList(data.models || [], data.active, data.cloud || [], data.local || [], data.router_status || {});
+  } catch (e) {
+    if (list) list.innerHTML = '<div class="empty-note">Failed to load models.</div>';
+    showToast('Error loading models: ' + e.message);
+  }
+}
+
+function formatTokenCount(n) {
+  if (n == null || n < 0) return '—';
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+
+function makeTokenBadge(status) {
+  const b = document.createElement('span');
+  b.className = 'token-badge';
+  if (!status) {
+    b.textContent = 'ready';
+    b.classList.add('ok');
+    return b;
+  }
+  if (status.cooldown_seconds > 0) {
+    b.textContent = `wait ${status.cooldown_seconds}s`;
+    b.classList.add('down');
+    b.title = status.last_error_msg || status.last_error_code || 'Model in cooldown';
+    return b;
+  }
+  if (status.source === 'unlimited') {
+    b.textContent = 'local ∞';
+    b.classList.add('ok');
+    return b;
+  }
+  const rem = status.remaining_tokens ?? 0;
+  const lim = Math.max(1, status.limit_tokens ?? 1);
+  const ratio = rem / lim;
+  b.textContent = `${formatTokenCount(rem)} left`;
+  b.title = status.source === 'header'
+    ? 'From provider rate-limit headers'
+    : `Estimated (${formatTokenCount(status.used_today || 0)} used today, ${formatTokenCount(status.used_1m || 0)}/min)`;
+  if (rem <= 0) b.classList.add('down');
+  else if (ratio < 0.2) b.classList.add('low');
+  else b.classList.add('ok');
+  return b;
+}
+
+function populateModelList(models, current, cloud = [], local = [], routerStatus = {}) {
   const list = document.getElementById('model-modal-list');
   const currentLabel = document.getElementById('model-modal-current');
-  currentLabel.textContent = current || '—';
+  if (currentLabel) currentLabel.textContent = current === 'auto' ? 'Auto (best available)' : (current || '—');
+  if (!list) return;
   list.innerHTML = '';
 
-  if (!models && !cloud && !local && !ollamaCloud) {
+  // Always offer Auto router at top
+  const autoLabel = document.createElement('div');
+  autoLabel.className = 'section-label';
+  autoLabel.textContent = 'Smart Routing';
+  list.appendChild(autoLabel);
+
+  const autoItem = document.createElement('div');
+  autoItem.className = `model-item ${current === 'auto' ? 'active' : ''}`;
+  autoItem.innerHTML = `<div class="model-check">${current === 'auto' ? '●' : ''}</div><span class="model-name">Auto (best available & tokens)</span><span class="token-badge ok">failover</span>`;
+  autoItem.onclick = async () => {
+    if (current === 'auto') { closeSettingsModal(); return; }
+    try {
+      await API.switchModel('auto');
+      activeModelLabel.textContent = 'auto';
+      showToast('Auto-routing enabled');
+      populateModelList(models, 'auto', cloud, local, routerStatus);
+    } catch (err) {
+      showToast('Failed to switch: ' + err.message);
+    }
+  };
+  list.appendChild(autoItem);
+
+  const total = (local?.length || 0) + (cloud?.length || 0);
+  if (!total) {
     const empty = document.createElement('div');
-    empty.style.padding = '20px';
-    empty.style.textAlign = 'center';
-    empty.style.color = '#666';
-    empty.textContent = 'No models found';
+    empty.className = 'empty-note';
+    empty.textContent = 'No models configured yet. Add one below.';
     list.appendChild(empty);
     return;
   }
 
-  function addSection(title, items, isOllamaCloud = false) {
-    if (!items || items.length === 0) return;
+  function addSection(title, items, isCloud) {
+    if (!items || !items.length) return;
     const label = document.createElement('div');
-    label.style.cssText = 'font-size:11px;color:#666;padding:8px 4px 4px;text-transform:uppercase;letter-spacing:0.5px;';
+    label.className = 'section-label';
     label.textContent = title;
     list.appendChild(label);
     items.forEach(m => {
       const item = document.createElement('div');
       item.className = `model-item ${m === current ? 'active' : ''}`;
-      
-      if (isOllamaCloud) {
-        // For Ollama Cloud models, m is an object with name, description, etc.
-        const providerIcon = '☁️';
-        const displayName = m.name || 'Unknown Model';
-        const provider = 'ollama-cloud';
-        const tags = (m.tags || []).slice(0, 3).join(' · '); // Show first 3 tags
-        
-        item.innerHTML = `
-          <div class="model-check">${m === current ? '✓' : ''}</div>
-          <span class="model-name">${providerIcon} ${displayName}</span>
-          ${tags ? `<span class="model-tags" style="font-size:10px;color:#888;margin-left:8px;">${tags}</span>` : ''}
-          <span class="model-size" style="font-size:10px;color:#888;">${provider}</span>
-        `;
-        
-        // Add pull button for Ollama Cloud models
-        if (!(m === current)) {
-          const pullBtn = document.createElement('button');
-          pullBtn.className = 'model-pull-btn';
-          pullBtn.textContent = 'Pull';
-          pullBtn.onclick = async () => {
-            pullBtn.textContent = 'Pulling...';
-            pullBtn.disabled = true;
-            try {
-              await API.pullModel(m.name);
-              showToast(`Started pulling ${m.name}`);
-              // Refresh model list after a delay to allow pull to start
-              setTimeout(() => {
-                API.models().then(data => {
-                  populateModelList(data.models || [], data.active, data.cloud || [], data.local || [], data.ollamaCloud || []);
-                  activeModelLabel.textContent = data.active || '—';
-                });
-              }, 2000);
-            } catch(e) {
-              pullBtn.textContent = 'Pull';
-              pullBtn.disabled = false;
-              showToast('Failed to start pull: ' + e.message);
-            }
-          };
-          item.appendChild(pullBtn);
-        }
-      } else {
-        const isCloud = typeof m === 'string' && m.includes(':');
-        const displayName = isCloud ? m.split(':')[1] : m;
-        const provider = isCloud ? m.split(':')[0] : 'ollama';
-        const providerIcon = provider === 'openai' ? '🔷' : provider === 'anthropic' ? '🟣' : provider === 'gemini' ? '✨' : isCloud ? '🔌' : '💻';
-        item.innerHTML = `
-          <div class="model-check">${m === current ? '✓' : ''}</div>
-          <span class="model-name">${providerIcon} ${displayName}</span>
-          <span class="model-size" style="font-size:10px;color:#888;">${provider}</span>
-        `;
+      const colonIdx = typeof m === 'string' ? m.indexOf(':') : -1;
+      const displayName = isCloud && colonIdx > 0 ? m.slice(colonIdx + 1) : m;
+      const provider = isCloud && colonIdx > 0 ? m.slice(0, colonIdx) : 'ollama';
+
+      const check = document.createElement('div');
+      check.className = 'model-check';
+      check.textContent = m === current ? '●' : '';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'model-name';
+      nameSpan.textContent = displayName;
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'model-size';
+      sizeSpan.textContent = provider;
+      item.appendChild(check);
+      item.appendChild(nameSpan);
+      item.appendChild(makeTokenBadge(routerStatus[m]));
+      item.appendChild(sizeSpan);
+
+      if (isCloud) {
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'remove-model-btn';
+        rm.textContent = 'Remove';
+        rm.onclick = async (e) => {
+          e.stopPropagation();
+          if (!confirm(`Remove model "${m}"?`)) return;
+          try {
+            await API.removeModel(m);
+            showToast(`Removed ${displayName}`);
+            loadAndShowModels();
+            loadModels();
+          } catch (err) {
+            showToast('Remove failed: ' + err.message);
+          }
+        };
+        item.appendChild(rm);
       }
-      
+
       item.onclick = async () => {
-        if (isOllamaCloud) {
-          if (m === current) { closeModelModal(); return; }
-          try {
-            // For Ollama Cloud models, we need to pull first then switch
-            await API.switchModel(`ollama-cloud:${m.name}`);
-            activeModelLabel.textContent = `ollama-cloud:${m.name}`;
-            showToast(`Switched to ${m.name}`);
-            populateModelList(models, `ollama-cloud:${m.name}`, cloud, local, ollamaCloud);
-          } catch(e) {
-            showToast('Failed to switch model: ' + e.message);
-          }
-        } else {
-          if (m === current) { closeModelModal(); return; }
-          try {
-            await API.switchModel(m);
-            activeModelLabel.textContent = m;
-            showToast(`Switched to ${m}`);
-            populateModelList(models, m, cloud, local, ollamaCloud);
-          } catch(e) {
-            showToast('Failed to switch model: ' + e.message);
-          }
+        if (m === current) { closeSettingsModal(); return; }
+        try {
+          await API.switchModel(m);
+          activeModelLabel.textContent = m;
+          showToast(`Switched to ${displayName}`);
+          populateModelList(models, m, cloud, local, routerStatus);
+        } catch (err) {
+          showToast('Failed to switch model: ' + err.message);
         }
       };
-      
       list.appendChild(item);
     });
   }
 
-  addSection('Local (Ollama)', local);
-  addSection('Cloud', cloud);
-  addSection('☁️ Ollama Cloud', ollamaCloud, true);
+  addSection('Local (Ollama)', local, false);
+  addSection('Cloud Providers', cloud, true);
 }
 
 async function refreshProviderSelect() {
@@ -1261,11 +1436,11 @@ async function refreshProviderSelect() {
       if (p.name !== 'ollama') {
         const opt = document.createElement('option');
         opt.value = p.name;
-        opt.textContent = p.name.charAt(0).toUpperCase() + p.name.slice(1) + (p.base_url ? '' : '');
+        opt.textContent = p.name.charAt(0).toUpperCase() + p.name.slice(1);
         sel.appendChild(opt);
       }
     });
-  } catch(e) {}
+  } catch (_) {}
   if ([...sel.options].some(o => o.value === current)) sel.value = current;
 }
 
@@ -1277,30 +1452,29 @@ function showAddModelModal() {
   document.getElementById('add-model-api-key').value = '';
   toggleApiKeyField();
 }
-
-function closeAddModelModal() {
-  document.getElementById('add-model-modal').style.display = 'none';
-}
-
+function closeAddModelModal() { document.getElementById('add-model-modal').style.display = 'none'; }
 function toggleApiKeyField() {
   const provider = document.getElementById('add-model-provider').value;
-  const section = document.getElementById('add-model-api-section');
-  section.style.display = provider === 'ollama' ? 'none' : 'block';
-  if (provider !== 'ollama') {
-    document.getElementById('add-model-api-key').placeholder = 'Leave blank to reuse stored key';
-  }
+  document.getElementById('add-model-api-section').style.display = provider === 'ollama' ? 'none' : 'block';
 }
 
 document.getElementById('add-model-btn').onclick = showAddModelModal;
+document.getElementById('reset-cooldowns-btn')?.addEventListener('click', async () => {
+  try {
+    await fetch('/models/reset-cooldown', { method: 'POST' });
+    showToast('All model cooldowns reset');
+    loadAndShowModels();
+  } catch (e) {
+    showToast('Reset failed: ' + e.message);
+  }
+});
 document.getElementById('add-model-provider').onchange = toggleApiKeyField;
 document.getElementById('add-model-close').onclick = closeAddModelModal;
-document.getElementById('add-model-modal').onclick = (e) => {
-  if (e.target === e.currentTarget) closeAddModelModal();
-};
+document.getElementById('add-model-modal').onclick = (e) => { if (e.target === e.currentTarget) closeAddModelModal(); };
 document.getElementById('add-model-add-provider-link').onclick = (e) => {
   e.preventDefault();
   closeAddModelModal();
-  showProvidersModal();
+  showSettingsModal('providers');
 };
 
 document.getElementById('add-model-submit').onclick = async () => {
@@ -1308,104 +1482,115 @@ document.getElementById('add-model-submit').onclick = async () => {
   const modelId = document.getElementById('add-model-id').value.trim();
   const apiKey = document.getElementById('add-model-api-key').value.trim();
   const errEl = document.getElementById('add-model-error');
-
-  if (!modelId) {
-    errEl.textContent = 'Please enter a model ID';
-    return;
-  }
-
+  if (!modelId) { errEl.textContent = 'Model ID is required'; return; }
+  errEl.textContent = '';
+  const btn = document.getElementById('add-model-submit');
+  btn.textContent = 'Adding...';
+  btn.disabled = true;
   try {
-    const btn = document.getElementById('add-model-submit');
-    btn.textContent = provider === 'ollama' ? 'Pulling model...' : 'Adding model...';
-    btn.disabled = true;
     await API.addModel({ model_id: modelId, provider, api_key: apiKey || undefined });
-    showToast(`Model ${modelId} added!`);
+    showToast(`Added ${provider}:${modelId}`);
     closeAddModelModal();
-    const data = await API.models();
-    populateModelList(data.models || [], data.active, data.cloud || [], data.local || []);
-    activeModelLabel.textContent = data.active || '—';
-  } catch(e) {
+    loadAndShowModels();
+    loadModels();
+  } catch (e) {
     errEl.textContent = e.message;
   } finally {
-    const btn = document.getElementById('add-model-submit');
     btn.textContent = 'Add Model';
     btn.disabled = false;
   }
 };
 
-document.getElementById('model-btn').onclick = async () => {
-  try {
-    const data = await API.models();
-    populateModelList(data.models || [], data.active, data.cloud || [], data.local || []);
-    if (!data.models || data.models.length === 0) {
-      showToast('No models found. Add one via the model selector.');
-      return;
-    }
-    showModelModal();
-  } catch(e) {
-    console.error(e);
-    showToast('Error: ' + (e.name === 'AbortError' ? 'timeout (Ollama not running?)' : e.message));
-  }
-};
-
-// ── Provider Management ────────────────────────────────────────
-
-function showProvidersModal() {
-  refreshProvidersList();
-  document.getElementById('providers-modal').style.display = 'flex';
-}
-
-function closeProvidersModal() {
-  document.getElementById('providers-modal').style.display = 'none';
-}
-
-document.getElementById('providers-modal-close').onclick = closeProvidersModal;
-document.getElementById('providers-modal').onclick = (e) => {
-  if (e.target === e.currentTarget) closeProvidersModal();
-};
-
 async function refreshProvidersList() {
   const list = document.getElementById('providers-list');
-  list.innerHTML = '<div style="color:#888;text-align:center;padding:20px;">Loading...</div>';
+  if (!list) return;
+  list.innerHTML = '<div class="empty-note">Loading...</div>';
   try {
     const data = await API.providers();
     list.innerHTML = '';
     (data.providers || []).forEach(p => {
       const card = document.createElement('div');
-      card.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:8px;background:#1e1e1e;border:1px solid #333;margin-bottom:6px;';
+      card.className = 'list-card';
+      card.style.cursor = 'default';
       const isBuiltin = ['ollama', 'openai', 'anthropic'].includes(p.name);
-      const icon = p.name === 'ollama' ? '💻' : p.name === 'openai' ? '🔷' : p.name === 'anthropic' ? '🟣' : '🔌';
-      card.innerHTML = `
-        <div>
-          <div style="font-size:14px;color:#ccc;">${icon} ${p.name} <span style="font-size:11px;color:#888;">${p.type}</span></div>
-          <div style="font-size:11px;color:#666;margin-top:2px;">${p.models.length} model(s)${p.base_url ? ' · ' + p.base_url : ''}</div>
-        </div>
-        ${isBuiltin ? '<span style="font-size:11px;color:#666;">built-in</span>' : '<button class="remove-provider-btn" style="background:#ff5b5b33;border:1px solid #ff5b5b;color:#ff5b5b;padding:4px 10px;border-radius:4px;cursor:pointer;font-size:12px;">Remove</button>'}
-      `;
-      if (!isBuiltin) {
-        card.querySelector('.remove-provider-btn').onclick = async () => {
-          if (!confirm(`Remove provider "${p.name}" and all its models?`)) return;
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      info.style.minWidth = '0';
+      const title = document.createElement('div');
+      title.style.fontWeight = '500';
+      title.textContent = `${p.name} `;
+      const typeTag = document.createElement('span');
+      typeTag.className = 'model-size';
+      typeTag.textContent = p.type;
+      title.appendChild(typeTag);
+      const meta = document.createElement('div');
+      meta.className = 'model-size';
+      meta.textContent = `${(p.models || []).length} model(s)${p.base_url ? ' · ' + p.base_url : ''}`;
+      info.appendChild(title);
+      info.appendChild(meta);
+      card.appendChild(info);
+
+      if (isBuiltin) {
+        const tag = document.createElement('span');
+        tag.className = 'model-size';
+        tag.textContent = 'built-in';
+        card.appendChild(tag);
+      } else {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'remove-provider-btn';
+        btn.textContent = 'Remove';
+        btn.onclick = async () => {
+          if (!confirm(`Remove provider "${p.name}" and its models?`)) return;
           try {
             await API.removeProvider(p.name);
-            showToast(`Provider "${p.name}" removed`);
+            showToast(`Removed ${p.name}`);
             refreshProvidersList();
-          } catch(e) {
+            loadModels();
+          } catch (e) {
             showToast('Failed to remove provider: ' + e.message);
           }
         };
+        card.appendChild(btn);
       }
       list.appendChild(card);
     });
-  } catch(e) {
-    list.innerHTML = '<div style="color:#ff5b5b;text-align:center;padding:20px;">Failed to load providers</div>';
+  } catch (_) {
+    list.innerHTML = '<div class="empty-note">Failed to load providers.</div>';
   }
 }
 
-document.getElementById('providers-btn').onclick = showProvidersModal;
 document.getElementById('add-provider-btn').onclick = () => {
-  closeProvidersModal();
   showAddProviderModal();
 };
+
+async function loadSystemStatusPanel() {
+  const panel = document.getElementById('system-health-panel');
+  const mods = document.getElementById('system-modules-list');
+  if (!panel || !mods) return;
+  panel.innerHTML = '<div class="empty-note">Checking...</div>';
+  mods.innerHTML = '';
+  try {
+    const r = await fetch('/health');
+    const d = await r.json();
+    const gpuText = d.vram_gb > 0 ? `${d.cuda_available ? 'CUDA' : 'CPU'} · ${d.vram_gb} GB` : 'Standby (lazy)';
+    const rows = [
+      ['Status', d.status === 'ok' ? 'Online' : 'Degraded'],
+      ['ChromaDB', `${d.chromadb_records ?? 0} vectors`],
+      ['Ollama', d.ollama_reachable ? 'Reachable' : 'Not running'],
+      ['Image Engine', gpuText],
+    ];
+    panel.innerHTML = rows.map(([k, v]) => `<div class="sys-card"><div class="sys-key">${k}</div><div class="sys-val">${v}</div></div>`).join('');
+    (d.enabled_modules || []).forEach(m => {
+      const pill = document.createElement('span');
+      pill.className = 'module-pill';
+      pill.textContent = m;
+      mods.appendChild(pill);
+    });
+  } catch (_) {
+    panel.innerHTML = '<div class="empty-note">Unable to read /health.</div>';
+  }
+}
 
 // ── Add Provider Modal ─────────────────────────────────────────
 
@@ -1478,6 +1663,8 @@ document.getElementById('add-provider-submit').onclick = async () => {
       showToast(`Provider "${name}" added! ${count} model(s) auto-detected.`);
     }
     closeAddProviderModal();
+    if (settingsModal && settingsModal.style.display === 'flex') refreshProvidersList();
+    loadModels();
   } catch(e) {
     errEl.textContent = e.message;
   } finally {
@@ -1698,3 +1885,257 @@ document.getElementById('reset-img-btn').onclick = () => {
   document.getElementById('img-upload-area').style.display = 'block';
 };
 
+
+
+// ── Health Status, Memory, Library, PDF & Welcome Prompts ─────────
+async function refreshHealthStatus() {
+  const dot = document.getElementById('health-dot');
+  const txt = document.getElementById('health-text');
+  const badge = document.getElementById('health-badge');
+  if (!dot || !txt) return;
+  try {
+    const r = await fetch('/health');
+    const data = await r.json();
+    const ok = r.ok && data.status === 'ok';
+    dot.classList.toggle('online', ok);
+    dot.classList.toggle('offline', !ok);
+    txt.textContent = ok ? 'online' : 'issue';
+    if (badge) {
+      badge.title = `Modules: ${(data.enabled_modules || []).join(', ')} | Vectors: ${data.chromadb_records ?? 0} | Ollama: ${data.ollama_reachable ? 'up' : 'down'}`;
+    }
+  } catch (_) {
+    dot.classList.remove('online');
+    dot.classList.add('offline');
+    txt.textContent = 'offline';
+  }
+}
+refreshHealthStatus();
+setInterval(refreshHealthStatus, 30000);
+
+// Welcome prompt chips
+document.querySelectorAll('.prompt-chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    const prompt = chip.getAttribute('data-prompt') || '';
+    msgInput.value = prompt;
+    autoResizeTextarea();
+    msgInput.focus();
+  });
+});
+
+// Unified Memory Modal (Pinned Facts + Recent Vectors)
+const memoryModal = document.getElementById('memory-modal');
+const memTabFacts = document.getElementById('mem-tab-facts');
+const memTabVectors = document.getElementById('mem-tab-vectors');
+const memPanelFacts = document.getElementById('mem-panel-facts');
+const memPanelVectors = document.getElementById('mem-panel-vectors');
+
+function switchMemoryTab(tab) {
+  memTabFacts?.classList.toggle('active', tab === 'facts');
+  memTabVectors?.classList.toggle('active', tab === 'vectors');
+  if (memPanelFacts) memPanelFacts.style.display = tab === 'facts' ? 'block' : 'none';
+  if (memPanelVectors) memPanelVectors.style.display = tab === 'vectors' ? 'block' : 'none';
+  if (tab === 'facts') loadFactsList();
+  else loadVectorsList();
+}
+
+async function loadFactsList() {
+  const list = document.getElementById('facts-list');
+  if (!list) return;
+  list.innerHTML = '<div class="empty-note">Loading...</div>';
+  try {
+    const r = await fetch('/memory/facts');
+    const data = await r.json();
+    const facts = data.facts || [];
+    list.innerHTML = '';
+    if (!facts.length) {
+      list.innerHTML = '<div class="empty-note">No pinned facts yet. Pin one above or say "Remember that..." in chat.</div>';
+      return;
+    }
+    facts.forEach(fact => {
+      const row = document.createElement('div');
+      row.className = 'list-card';
+      row.style.cursor = 'default';
+      const span = document.createElement('span');
+      span.style.flex = '1';
+      span.textContent = fact.content;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'modal-close';
+      del.style.fontSize = '16px';
+      del.textContent = '×';
+      del.title = 'Delete fact';
+      del.onclick = async () => {
+        await fetch(`/memory/facts/${encodeURIComponent(fact.id)}`, { method: 'DELETE' });
+        loadFactsList();
+      };
+      row.appendChild(span);
+      row.appendChild(del);
+      list.appendChild(row);
+    });
+  } catch (_) {
+    list.innerHTML = '<div class="empty-note">Failed to load facts.</div>';
+  }
+}
+
+async function loadVectorsList() {
+  const list = document.getElementById('vectors-list');
+  if (!list) return;
+  list.innerHTML = '<div class="empty-note">Loading...</div>';
+  try {
+    const data = await API.getMemories();
+    const memories = data.memories || [];
+    list.innerHTML = '';
+    if (!memories.length) {
+      list.innerHTML = '<div class="empty-note">No vector memories stored yet.</div>';
+      return;
+    }
+    memories.forEach(m => {
+      const card = document.createElement('div');
+      card.className = 'list-card';
+      card.style.flexDirection = 'column';
+      card.style.alignItems = 'flex-start';
+      card.style.gap = '4px';
+      card.style.cursor = 'default';
+      const role = document.createElement('span');
+      role.className = 'model-size';
+      role.textContent = m.role || 'memory';
+      const body = document.createElement('div');
+      body.style.fontSize = '12.5px';
+      body.style.color = 'var(--text-secondary)';
+      body.textContent = (m.content || '').slice(0, 220);
+      card.appendChild(role);
+      card.appendChild(body);
+      list.appendChild(card);
+    });
+  } catch (_) {
+    list.innerHTML = '<div class="empty-note">RAG module disabled or failed to load.</div>';
+  }
+}
+
+document.getElementById('memory-btn')?.addEventListener('click', () => {
+  memoryModal.style.display = 'flex';
+  switchMemoryTab('facts');
+});
+document.getElementById('memory-modal-close')?.addEventListener('click', () => { memoryModal.style.display = 'none'; });
+memoryModal?.addEventListener('click', (e) => { if (e.target === memoryModal) memoryModal.style.display = 'none'; });
+memTabFacts?.addEventListener('click', () => switchMemoryTab('facts'));
+memTabVectors?.addEventListener('click', () => switchMemoryTab('vectors'));
+
+document.getElementById('fact-add-btn')?.addEventListener('click', async () => {
+  const input = document.getElementById('fact-input');
+  const content = input.value.trim();
+  if (!content) return;
+  const r = await fetch('/memory/facts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  if (r.ok) {
+    input.value = '';
+    loadFactsList();
+    showToast('Fact pinned');
+  }
+});
+document.getElementById('fact-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') document.getElementById('fact-add-btn')?.click();
+});
+
+// Media Library Modal
+const libraryModal = document.getElementById('library-modal');
+const libTabImages = document.getElementById('lib-tab-images');
+const libTabPdfs = document.getElementById('lib-tab-pdfs');
+
+async function loadLibraryTab(kind) {
+  const grid = document.getElementById('library-grid');
+  if (!grid) return;
+  libTabImages?.classList.toggle('active', kind === 'images');
+  libTabPdfs?.classList.toggle('active', kind === 'pdfs');
+  grid.innerHTML = '<div class="empty-note">Loading...</div>';
+  try {
+    const r = await fetch(kind === 'images' ? '/images' : '/pdfs');
+    const data = await r.json();
+    const items = (kind === 'images' ? data.images : data.pdfs) || [];
+    grid.innerHTML = '';
+    if (!items.length) {
+      grid.innerHTML = `<div class="empty-note">No generated ${kind} yet.</div>`;
+      return;
+    }
+    items.forEach(item => {
+      const card = document.createElement('a');
+      card.href = item.url;
+      card.target = '_blank';
+      card.rel = 'noopener';
+      card.className = 'lib-card';
+      if (kind === 'images') {
+        const img = document.createElement('img');
+        img.src = item.url;
+        img.className = 'lib-thumb';
+        card.appendChild(img);
+      } else {
+        const icon = document.createElement('div');
+        icon.className = 'lib-pdf-icon';
+        icon.innerHTML = '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+        card.appendChild(icon);
+      }
+      const label = document.createElement('div');
+      label.className = 'lib-name';
+      label.textContent = item.filename;
+      card.appendChild(label);
+      grid.appendChild(card);
+    });
+  } catch (_) {
+    grid.innerHTML = '<div class="empty-note">Module disabled or failed to load.</div>';
+  }
+}
+
+document.getElementById('library-btn')?.addEventListener('click', () => {
+  libraryModal.style.display = 'flex';
+  loadLibraryTab('images');
+});
+document.getElementById('library-modal-close')?.addEventListener('click', () => { libraryModal.style.display = 'none'; });
+libraryModal?.addEventListener('click', (e) => { if (e.target === libraryModal) libraryModal.style.display = 'none'; });
+libTabImages?.addEventListener('click', () => loadLibraryTab('images'));
+libTabPdfs?.addEventListener('click', () => loadLibraryTab('pdfs'));
+
+// Generate PDF Modal (inside + menu)
+const pdfGenModal = document.getElementById('pdf-gen-modal');
+document.getElementById('pdf-gen-menu-btn')?.addEventListener('click', () => {
+  setAttachMenuOpen(false);
+  pdfGenModal.style.display = 'flex';
+});
+document.getElementById('pdf-gen-modal-close')?.addEventListener('click', () => { pdfGenModal.style.display = 'none'; });
+pdfGenModal?.addEventListener('click', (e) => { if (e.target === pdfGenModal) pdfGenModal.style.display = 'none'; });
+document.getElementById('pdf-gen-submit')?.addEventListener('click', async () => {
+  const title = document.getElementById('pdf-gen-title').value.trim();
+  const content = document.getElementById('pdf-gen-content').value.trim();
+  const filename = document.getElementById('pdf-gen-filename').value.trim() || null;
+  if (!title && !content) {
+    showToast('Enter a title or content');
+    return;
+  }
+  const r = await fetch('/pdf/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title, content, filename }),
+  });
+  const data = await r.json();
+  if (data.success && data.filename) {
+    pdfGenModal.style.display = 'none';
+    welcome.classList.add('hidden');
+    const bubble = addMessage('bot', data.message);
+    const card = document.createElement('div');
+    card.className = 'pdf-preview-card';
+    card.style.marginTop = '10px';
+    const link = document.createElement('a');
+    link.className = 'pdf-open-btn';
+    link.href = data.url;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = 'Download PDF';
+    card.appendChild(link);
+    bubble.appendChild(card);
+    showToast('PDF generated');
+  } else {
+    showToast(data.message || data.detail || 'PDF generation failed');
+  }
+});

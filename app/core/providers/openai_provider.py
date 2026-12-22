@@ -1,6 +1,6 @@
 import base64
 from openai import OpenAI
-from .base import LLMProvider
+from .base import LLMProvider, call_with_rate_limit_headers
 from .openai_compatible_provider import _accumulate_delta_tool_calls, _format_native_tool_calls
 from typing import Generator
 
@@ -46,7 +46,7 @@ class OpenAIProvider(LLMProvider):
             req_kwargs["tools"] = tools
             req_kwargs["tool_choice"] = "auto"
 
-        response = client.chat.completions.create(**req_kwargs)
+        response = call_with_rate_limit_headers(self, client.chat.completions, **req_kwargs)
         if stream:
             tool_buffer: dict[int, dict] = {}
             for chunk in response:

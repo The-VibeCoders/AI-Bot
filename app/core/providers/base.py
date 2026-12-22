@@ -73,6 +73,27 @@ def classify_error(exc: Exception, provider_name: str = "") -> ProviderError:
     return ProviderError(safe, code=code, provider=provider_name)
 
 
+def call_with_rate_limit_headers(provider: "LLMProvider", resource, **kwargs):
+    """Use SDK .with_raw_response.create() when available to capture live rate-limit headers."""
+    provider.last_rate_limit_headers = {}
+    raw_resource = getattr(resource, "with_raw_response", None)
+    if (
+        raw_resource is not None
+        and callable(getattr(raw_resource, "create", None))
+        and not hasattr(raw_resource, "_mock_return_value")
+    ):
+        raw_resp = raw_resource.create(**kwargs)
+        headers = getattr(raw_resp, "headers", None)
+        if headers:
+            provider.last_rate_limit_headers = {
+                str(k): str(v)
+                for k, v in dict(headers).items()
+                if "ratelimit" in str(k).lower() or str(k).lower() == "retry-after"
+            }
+        return raw_resp.parse()
+    return resource.create(**kwargs)
+
+
 class LLMProvider(ABC):
     """Abstract Base Class for all LLM Providers (Local or Cloud)."""
 
@@ -84,6 +105,7 @@ class LLMProvider(ABC):
         self.model_id = model_id
         self.api_key = api_key
         self.base_url = base_url
+        self.last_rate_limit_headers: dict[str, str] = {}
 
     @abstractmethod
     def _do_chat_stream(self, messages: list, stream: bool = True) -> Generator[str, None, None]:

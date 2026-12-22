@@ -1,6 +1,6 @@
 import base64
 from anthropic import Anthropic
-from .base import LLMProvider
+from .base import LLMProvider, call_with_rate_limit_headers
 from .openai_compatible_provider import _format_native_tool_calls
 from typing import Generator
 
@@ -87,7 +87,7 @@ class AnthropicProvider(LLMProvider):
             if ant_tools:
                 kwargs["tools"] = ant_tools
 
-        response = client.messages.create(**kwargs)
+        response = call_with_rate_limit_headers(self, client.messages, **kwargs)
         if stream:
             tool_buffer: dict[int, dict] = {}
             for event in response:

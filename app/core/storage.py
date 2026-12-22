@@ -199,6 +199,18 @@ class SQLiteStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def rename_session(self, user_id: str, session_id: str, title: str) -> bool:
+        clean = (title or "").strip()[:120]
+        if not clean:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (clean, time.time(), session_id, user_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
     # ── Projects ─────────────────────────────────────────────────────
 
     def list_projects(self, user_id: str, limit: int = 10) -> list[dict]:

@@ -2,11 +2,14 @@ import os
 import uuid
 import chromadb
 from app.core.config import BASE_DIR
+from app.core.logging_config import get_logger
 from app.utils.compat import _embed
+
+logger = get_logger("database")
 
 class ChromaMemoryDB:
     def __init__(self):
-        print(">> Booting High-Speed Vector Engine (ChromaDB)...")
+        logger.info("Booting High-Speed Vector Engine (ChromaDB)...")
         self.db_path = os.path.join(BASE_DIR, "chroma_db")
         self.client = chromadb.PersistentClient(path=self.db_path)
         
@@ -14,7 +17,7 @@ class ChromaMemoryDB:
             name="doremon_memories",
             metadata={"hnsw:space": "cosine"}
         )
-        print(f"[OK] ChromaDB Online. Collection count: {self.collection.count()}")
+        logger.info("ChromaDB Online. Collection count: %d", self.collection.count())
 
     def remember(
         self,
@@ -29,7 +32,7 @@ class ChromaMemoryDB:
         try:
             vector = precomputed_vector if precomputed_vector is not None else _embed(content)
         except Exception as e:
-            print(f"   [ERROR] Embedding failed: {e}")
+            logger.error("Embedding failed: %s", e)
             return None
 
         if not vector:
@@ -136,16 +139,16 @@ class ChromaMemoryDB:
         if user_id:
             try:
                 self.collection.delete(where={"user_id": user_id})
-                print(f">> Memory wiped for user {user_id}.")
+                logger.info("Memory wiped for user %s.", user_id)
             except Exception as e:
-                print(f"Failed to clear for user {user_id}: {e}")
+                logger.error("Failed to clear memory for user %s: %s", user_id, e)
         else:
             self.client.delete_collection("doremon_memories")
             self.collection = self.client.get_or_create_collection(
                 name="doremon_memories",
                 metadata={"hnsw:space": "cosine"}
             )
-            print(">> All Memory wiped.")
+            logger.info("All memory wiped.")
 
     def get_recent(self, user_id: str, limit: int = 10) -> list[dict]:
         try:
