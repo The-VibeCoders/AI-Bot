@@ -5,9 +5,91 @@ import threading
 from cryptography.fernet import Fernet, InvalidToken
 from app.core.config import BASE_DIR
 
-KEYS_FILE = os.path.join(BASE_DIR, "provider_keys.json")
+KEYS_FILE = os.getenv("DOREMON_KEYS_PATH") or os.path.join(BASE_DIR, "provider_keys.json")
 KEY_FILE = os.getenv("DOREMON_SECRET_KEY_PATH") or os.path.join(BASE_DIR, ".secret_key")
 _LOCK = threading.RLock()
+
+# Cloud deployment env-var fallbacks (used when not stored in provider_keys.json,
+# so Render/Railway/Docker restarts keep working without re-entering keys in the UI).
+ENV_PROVIDER_DEFAULTS = {
+    "openai": {
+        "env_vars": ("OPENAI_API_KEY",),
+        "type": "openai",
+        "base_url": None,
+        "models_env": "OPENAI_MODELS",
+        "default_models": ("gpt-4o-mini", "gpt-4o"),
+    },
+    "anthropic": {
+        "env_vars": ("ANTHROPIC_API_KEY",),
+        "type": "anthropic",
+        "base_url": None,
+        "models_env": "ANTHROPIC_MODELS",
+        "default_models": ("claude-3-5-sonnet-latest",),
+    },
+    "gemini": {
+        "env_vars": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "type": "gemini",
+        "base_url": None,
+        "models_env": "GEMINI_MODELS",
+        "default_models": ("gemini-2.0-flash",),
+    },
+    "groq": {
+        "env_vars": ("GROQ_API_KEY",),
+        "type": "openai_compatible",
+        "base_url": "https://api.groq.com/openai/v1",
+        "models_env": "GROQ_MODELS",
+        "default_models": ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"),
+    },
+    "openrouter": {
+        "env_vars": ("OPENROUTER_API_KEY",),
+        "type": "openai_compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "models_env": "OPENROUTER_MODELS",
+        "default_models": ("openrouter/free",),
+    },
+    "deepseek": {
+        "env_vars": ("DEEPSEEK_API_KEY",),
+        "type": "openai_compatible",
+        "base_url": "https://api.deepseek.com/v1",
+        "models_env": "DEEPSEEK_MODELS",
+        "default_models": ("deepseek-chat",),
+    },
+    "mistral": {
+        "env_vars": ("MISTRAL_API_KEY",),
+        "type": "mistral",
+        "base_url": None,
+        "models_env": "MISTRAL_MODELS",
+        "default_models": ("mistral-small-latest",),
+    },
+    "cohere": {
+        "env_vars": ("COHERE_API_KEY",),
+        "type": "cohere",
+        "base_url": None,
+        "models_env": "COHERE_MODELS",
+        "default_models": ("command-r-plus",),
+    },
+}
+
+
+def _env_key_for_provider(provider: str) -> str | None:
+    cfg = ENV_PROVIDER_DEFAULTS.get(provider)
+    if not cfg:
+        return None
+    for env_name in cfg["env_vars"]:
+        val = (os.getenv(env_name) or "").strip()
+        if val:
+            return val
+    return None
+
+
+def _env_models_for_provider(provider: str) -> list[str]:
+    cfg = ENV_PROVIDER_DEFAULTS.get(provider)
+    if not cfg:
+        return []
+    raw = (os.getenv(cfg["models_env"]) or "").strip()
+    if raw:
+        return [m.strip() for m in raw.split(",") if m.strip()]
+    return list(cfg["default_models"])
 
 DEFAULT_PROVIDERS = {
     "openai": {"type": "openai", "base_url": None, "options": {}},
@@ -85,13 +167,14 @@ def _save(data):
 
 
 def save_provider(provider: str, provider_type: str, api_key: str, base_url: str = None):
+    cleaned_key = (api_key or "").strip()
     with _LOCK:
         data = _load()
         providers = data.setdefault("providers", {})
         providers[provider] = {
             "type": provider_type,
-            "api_key": _encrypt(api_key) if api_key else "",
-            "base_url": base_url,
+            "api_key": _encrypt(cleaned_key) if cleaned_key else "",
+            "base_url": (base_url or "").strip() or None,
             "models": providers.get(provider, {}).get("models", []),
         }
         _save(data)
@@ -113,14 +196,28 @@ def remove_provider(provider: str) -> bool:
 
 def get_provider_info(provider: str) -> dict | None:
     data = _load()
-    return data.get("providers", {}).get(provider)
+    stored = data.get("providers", {}).get(provider)
+    if stored:
+        return stored
+    if _env_key_for_provider(provider):
+        cfg = ENV_PROVIDER_DEFAULTS[provider]
+        return {
+            "type": cfg["type"],
+            "base_url": cfg["base_url"],
+            "api_key": "",
+            "models": _env_models_for_provider(provider),
+            "source": "env",
+        }
+    return None
 
 
 def get_key(provider: str) -> str | None:
-    info = get_provider_info(provider)
-    if not info:
-        return None
-    return _decrypt(info.get("api_key", "")) or None
+    info = _load().get("providers", {}).get(provider)
+    if info:
+        dec = (_decrypt(info.get("api_key", "")) or "").strip()
+        if dec:
+            return dec
+    return _env_key_for_provider(provider)
 
 
 def get_base_url(provider: str) -> str | None:
@@ -151,15 +248,29 @@ def save_key(provider: str, model_id: str, api_key: str = None):
 
 def get_provider_for_model(model_id: str) -> str | None:
     data = _load()
-    return data.get("model_map", {}).get(model_id)
+    found = data.get("model_map", {}).get(model_id)
+    if found:
+        return found
+    for provider in ENV_PROVIDER_DEFAULTS:
+        if _env_key_for_provider(provider) and model_id in _env_models_for_provider(provider):
+            return provider
+    return None
 
 
 def list_cloud_models() -> list[dict]:
     data = _load()
     result = []
+    seen: set[tuple[str, str]] = set()
     for provider, info in data.get("providers", {}).items():
         for m in info.get("models", []):
             result.append({"model": m, "provider": provider})
+            seen.add((provider, m))
+    for provider in ENV_PROVIDER_DEFAULTS:
+        if _env_key_for_provider(provider) and provider not in data.get("providers", {}):
+            for m in _env_models_for_provider(provider):
+                if (provider, m) not in seen:
+                    result.append({"model": m, "provider": provider})
+                    seen.add((provider, m))
     return result
 
 
@@ -182,7 +293,18 @@ def remove_model(model_id: str) -> bool:
 def list_providers() -> list[dict]:
     data = _load()
     providers = data.get("providers", {})
-    return [{"name": k, "type": v.get("type", "unknown"), "base_url": v.get("base_url"), "models": v.get("models", [])} for k, v in providers.items()] + [{"name": "ollama", "type": "ollama", "base_url": None, "models": []}]
+    out = [{"name": k, "type": v.get("type", "unknown"), "base_url": v.get("base_url"), "models": v.get("models", [])} for k, v in providers.items()]
+    for name, cfg in ENV_PROVIDER_DEFAULTS.items():
+        if name not in providers and _env_key_for_provider(name):
+            out.append({
+                "name": name,
+                "type": cfg["type"],
+                "base_url": cfg["base_url"],
+                "models": _env_models_for_provider(name),
+                "source": "env",
+            })
+    out.append({"name": "ollama", "type": "ollama", "base_url": None, "models": []})
+    return out
 
 
 def detect_models(provider_type: str, api_key: str, base_url: str = None) -> list[str]:

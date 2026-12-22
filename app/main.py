@@ -269,7 +269,9 @@ def add_provider(req: ProviderAddRequest):
         raise HTTPException(status_code=400, detail=f"Unsupported provider type '{req.type}'. Supported: {', '.join(supported)}")
     if req.type == "openai_compatible" and not (req.base_url and req.base_url.strip()):
         raise HTTPException(status_code=400, detail="Base URL is required for openai_compatible providers")
-    bot.provider_manager.save_provider(name, req.type, req.api_key, req.base_url.strip() if req.base_url else None)
+    if not (req.api_key and req.api_key.strip()):
+        raise HTTPException(status_code=400, detail="API key is required")
+    bot.provider_manager.save_provider(name, req.type, req.api_key.strip(), req.base_url.strip() if req.base_url else None)
     detected = []
     warning = None
     try:

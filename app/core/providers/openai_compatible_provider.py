@@ -1,6 +1,6 @@
 import json
 from openai import OpenAI
-from .base import LLMProvider, call_with_rate_limit_headers
+from .base import AUTH_ERROR, LLMProvider, ProviderError, call_with_rate_limit_headers
 from typing import Generator
 
 
@@ -51,7 +51,14 @@ class OpenAICompatibleProvider(LLMProvider):
         stream: bool = True,
         tools: list[dict] | None = None,
     ) -> Generator[str, None, None]:
-        kwargs = {"api_key": self.api_key}
+        cleaned_key = (self.api_key or "").strip()
+        if not cleaned_key:
+            raise ProviderError(
+                "API key is missing for this provider. Add it in Settings -> Providers or set the provider's API key env var (e.g. GROQ_API_KEY / OPENROUTER_API_KEY).",
+                code=AUTH_ERROR,
+                provider=self.__class__.__name__,
+            )
+        kwargs = {"api_key": cleaned_key}
         if self.base_url:
             kwargs["base_url"] = self.base_url
         client = OpenAI(**kwargs)

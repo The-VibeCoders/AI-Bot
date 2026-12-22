@@ -51,6 +51,27 @@ class TestKeyStoreHardening(unittest.TestCase):
         with patch("cohere.ClientV2", cohere_cls):
             self.assertEqual(key_store.detect_models("cohere", "k"), ["command-r-plus"])
 
+    def test_env_var_provider_fallback_and_whitespace_strip(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": "  gsk_env_key_123  ", "GROQ_MODELS": "llama-test"}):
+            self.assertEqual(key_store.get_key("groq"), "gsk_env_key_123")
+            self.assertEqual(key_store.get_provider_type("groq"), "openai_compatible")
+            self.assertEqual(key_store.get_base_url("groq"), "https://api.groq.com/openai/v1")
+            self.assertEqual(key_store.get_provider_for_model("llama-test"), "groq")
+            names = [p["name"] for p in key_store.list_providers()]
+            self.assertIn("groq", names)
+            models = key_store.list_cloud_models()
+            self.assertIn({"model": "llama-test", "provider": "groq"}, models)
+
+    def test_openai_compatible_empty_key_raises_clear_auth_error(self):
+        from app.core.providers.base import AUTH_ERROR, ProviderError
+        from app.core.providers.openai_compatible_provider import OpenAICompatibleProvider
+
+        prov = OpenAICompatibleProvider("openrouter/free", api_key="   ", base_url="https://openrouter.ai/api/v1")
+        with self.assertRaises(ProviderError) as ctx:
+            list(prov.chat_stream([{"role": "user", "content": "hi"}]))
+        self.assertEqual(ctx.exception.code, AUTH_ERROR)
+        self.assertIn("missing", str(ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()
