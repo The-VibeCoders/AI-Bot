@@ -68,10 +68,11 @@ project/
 │   ├── styles.css                      # Dark theme UI
 │   └── App.js                          # Frontend chat/session/image-editor logic
 ├── cli.py                              # Terminal chat client (no web UI required)
+├── .gitignore                          # Ignores venv, caches, secrets, runtime files
 └── requirements.txt                    # Python dependencies
 ```
 
-*(Runtime-generated, not part of the repo: `sessions/`, `chroma_db/`, `uploads/`, `provider_keys.json`, `.secret_key`.)*
+*(Runtime-generated, not part of the repo: `sessions/`, `projects/`, `chroma_db/`, `uploads/`, `images/`, `pdfs/`, `static/thumbnails/`, `provider_keys.json`, `.secret_key`.)*
 
 ## 🚀 Installation & Setup
 

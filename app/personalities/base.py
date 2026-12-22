@@ -38,7 +38,7 @@ class BasePersonality(ABC):
         """Tool names that need human approval before execution."""
         return []
 
-    def execute_tool(self, tool_name: str, arguments: dict) -> str:
+    def execute_tool(self, tool_name: str, arguments: dict, work_dir: str = "") -> str:
         """Execute a tool and return result as a string for the LLM.
         Raises ValueError for unknown tools."""
         raise ValueError(f"Unknown tool: {tool_name}")

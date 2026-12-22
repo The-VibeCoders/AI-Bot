@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime data & generated files
+sessions/
+projects/
+chroma_db/
+uploads/
+images/
+pdfs/
+static/thumbnails/
+gen_*.png
+edit_*.png
+
+# Secrets
+.secret_key
+provider_keys.json
+.env
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

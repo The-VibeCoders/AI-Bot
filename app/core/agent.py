@@ -1,19 +1,49 @@
+import ast
 import atexit
 import json
+import mimetypes
 import os
 import re
 import uuid
 import time
 import threading
 import ollama
-from app.core.config import STM_WINDOW, SESSIONS_DIR, PROJECTS_DIR, MAX_TOOL_CALL_LOOPS
+from app.core.config import (
+    APPROVAL_TIMEOUT,
+    BASE_DIR,
+    MAX_DOC_CONTEXT_CHARS,
+    MAX_PDF_VISION_PAGES,
+    MAX_TOOL_CALL_LOOPS,
+    PROJECTS_DIR,
+    SESSIONS_DIR,
+    STM_WINDOW,
+)
 from app.core.database import ChromaMemoryDB
-from app.utils.compat import _embed
-from app.services.scraper_service import get_web_context
-from app.services.pdf_service import ingest_pdf
+from app.core.project_map import build_project_map
+from app.core.understanding import (
+    plan_turn,
+    repair_and_parse_json,
+    strip_tool_call_blocks,
+    validate_tool_call,
+)
+from app.utils.compat import embed_or_none
+from app.services.scraper_service import fetch_page_text, get_web_context
+from app.utils.search_intent import is_explicit_web_search, should_auto_search
+from app.services.pdf_service import (
+    cache_extracted_text,
+    extract_pdf_text,
+    ingest_pdf,
+    ingest_pdf_detailed,
+    load_cached_text,
+    render_pdf_pages,
+    select_relevant_chunks,
+)
 from app.services.image_service import ImageService
+from app.services.pdf_gen_service import generate_pdf
+from app.utils.image_intent import extract_image_prompt
 from app.core.providers.manager import ProviderManager
 from app.core.providers.base import ProviderError, CONTEXT_LENGTH_EXCEEDED, sanitize_error
+from app.core.security import is_valid_session_id, resolve_within
 from app.personalities.registry import PersonalityRegistry
 
 
@@ -154,13 +184,15 @@ class LocalDoremonMaster:
         projects = [p for p in projects if p.get("id") != project_id]
         self._save_projects(user_id, projects)
 
-    def approve_tool(self, req_id: str, approved: bool):
+    def approve_tool(self, req_id: str, approved: bool) -> bool:
         with self._approval_lock:
             entry = self.pending_approvals.get(req_id)
-            if entry:
-                entry["approved"] = approved
-                entry["resolved"] = True
-                entry.get("event", threading.Event()).set()
+            if not entry:
+                return False
+            entry["approved"] = approved
+            entry["resolved"] = True
+            entry.get("event", threading.Event()).set()
+            return True
 
     def git_undo(self, user_id: str) -> str:
         state = self._get_user_state(user_id)
@@ -172,13 +204,15 @@ class LocalDoremonMaster:
             save = subprocess.run(["git", "rev-parse", "HEAD"], cwd=work_dir, capture_output=True, text=True, timeout=10)
             if save.returncode == 0:
                 state["undo_point"] = save.stdout.strip()
+            dirty = subprocess.run(["git", "status", "--porcelain"], cwd=work_dir, capture_output=True, text=True, timeout=10)
+            dirty_note = "\n[NOTE] Uncommitted working-tree changes were discarded." if dirty.stdout.strip() else ""
             result = subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=work_dir, capture_output=True, text=True, timeout=10)
             output = result.stdout[:3000] if result.stdout else ""
             if result.stderr:
                 output += "\n" + result.stderr[:2000] if output else result.stderr[:2000]
             if "fatal" in (result.stdout + result.stderr).lower():
                 return f"[ERROR] Undo failed: {output}"
-            return f"[SUCCESS] Undo successful.\n{output}"
+            return f"[SUCCESS] Undo successful.{dirty_note}\n{output}"
         except Exception as e:
             return f"[ERROR] git_undo: {e}"
 
@@ -221,7 +255,8 @@ class LocalDoremonMaster:
     def save_session(self, user_id: str, session_id: str = None, force: bool = False):
         state = self._get_user_state(user_id)
         sid = session_id or state["active_session"]
-        if not sid or sid in ("null", "undefined"): return
+        if not is_valid_session_id(sid):
+            return
         session_data = state["sessions"][sid]
         memory = session_data["messages"]
         if not memory and not force: return
@@ -229,15 +264,17 @@ class LocalDoremonMaster:
         title = next((msg["content"][:30] + "..." for msg in memory if msg["role"] == "user"), "New Chat")
         user_dir = os.path.join(SESSIONS_DIR, user_id)
         os.makedirs(user_dir, exist_ok=True)
-        filepath = os.path.join(user_dir, f"{sid}.json")
+        filepath = resolve_within(user_dir, os.path.join(user_dir, f"{sid}.json"))
 
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump({"id": sid, "title": title, "messages": memory, "attachments": session_data["attachments"], "timestamp": time.time()}, f)
 
     def load_session(self, user_id: str, session_id: str):
+        if not is_valid_session_id(session_id):
+            return False
         state = self._get_user_state(user_id)
         user_dir = os.path.join(SESSIONS_DIR, user_id)
-        filepath = os.path.join(user_dir, f"{session_id}.json")
+        filepath = resolve_within(user_dir, os.path.join(user_dir, f"{session_id}.json"))
         if os.path.exists(filepath):
             with open(filepath, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -268,12 +305,11 @@ class LocalDoremonMaster:
     def switch_model(self, user_id: str, model_name: str, session_id: str = None) -> str:
         state = self._get_user_state(user_id)
         state["model"] = model_name
-        if session_id is None:
-            for sid in state["sessions"]:
-                state["sessions"][sid]["messages"] = []
-        else:
-            self._get_stm(user_id, session_id).clear()
         return f"[SWITCH] Switched to '{model_name}'"
+
+    def invalidate_model_cache(self):
+        self._model_cache = None
+        self._model_cache_time = 0
 
     def clear_context(self, user_id: str, session_id: str = None):
         sid = session_id or self.get_active_session(user_id)
@@ -305,20 +341,167 @@ class LocalDoremonMaster:
         self._model_cache_time = now
         return models
 
+    def _parse_legacy_tool_args(self, args_str: str) -> dict:
+        """Parse keyword arguments supporting quotes, escapes, and nested punctuation."""
+        args = {}
+        i = 0
+        n = len(args_str)
+        while i < n:
+            while i < n and args_str[i] in " ,\t\r\n":
+                i += 1
+            if i >= n:
+                break
+            key_start = i
+            while i < n and (args_str[i].isalnum() or args_str[i] == "_"):
+                i += 1
+            key = args_str[key_start:i]
+            while i < n and args_str[i] in " \t":
+                i += 1
+            if not key or i >= n or args_str[i] != "=":
+                break
+            i += 1
+            while i < n and args_str[i] in " \t":
+                i += 1
+            if i >= n:
+                break
+            if args_str[i] in ('"', "'"):
+                quote = args_str[i]
+                i += 1
+                buf = []
+                while i < n:
+                    ch = args_str[i]
+                    if ch == "\\" and i + 1 < n:
+                        nxt = args_str[i + 1]
+                        escape_map = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
+                        buf.append(escape_map.get(nxt, "\\" + nxt))
+                        i += 2
+                    elif ch == quote:
+                        i += 1
+                        break
+                    else:
+                        buf.append(ch)
+                        i += 1
+                args[key] = "".join(buf)
+            else:
+                val_start = i
+                while i < n and args_str[i] != ",":
+                    i += 1
+                raw_val = args_str[val_start:i].strip()
+                try:
+                    args[key] = ast.literal_eval(raw_val)
+                except (ValueError, SyntaxError):
+                    if raw_val.lower() == "true":
+                        args[key] = True
+                    elif raw_val.lower() == "false":
+                        args[key] = False
+                    elif raw_val.lower() in ("null", "none"):
+                        args[key] = None
+                    else:
+                        args[key] = raw_val
+        return args
+
     def _parse_tool_calls(self, text: str) -> list[dict]:
-        pattern = r'\[\[TOOL_CALL:\s*(\w+)\(([^)]*)\)\]\]'
-        matches = re.findall(pattern, text)
-        results = []
-        for name, args_str in matches:
-            args = {}
-            if args_str.strip():
-                arg_pattern = r'(\w+)=("(?:[^"\\]|\\.)*"|[^,)\s]+)'
-                for m in re.finditer(arg_pattern, args_str):
-                    key = m.group(1)
-                    value = m.group(2).strip('"')
-                    args[key] = value
-            results.append({"name": name, "args": args})
+        """Parse fenced JSON tool_call blocks and legacy balanced [[TOOL_CALL: ...]] markers."""
+        results: list[dict] = []
+
+        # 1. Preferred format: ```tool_call\n{"name": "...", "arguments": {...}}\n```
+        json_block_re = re.compile(r"```tool_call\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+        for block in json_block_re.findall(text):
+            payload = repair_and_parse_json(block)
+            if payload is None:
+                continue
+            items = payload if isinstance(payload, list) else [payload]
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    args = item.get("arguments")
+                    if args is None:
+                        args = item.get("args", {})
+                    if not isinstance(args, dict):
+                        args = {}
+                    results.append({"name": item["name"].strip(), "args": args})
+
+        # 2. Legacy balanced-paren format: [[TOOL_CALL: name(k="v")]]
+        marker = "[[TOOL_CALL:"
+        pos = 0
+        while True:
+            start = text.find(marker, pos)
+            if start == -1:
+                break
+            cursor = start + len(marker)
+            while cursor < len(text) and text[cursor] in " \t\r\n":
+                cursor += 1
+            name_start = cursor
+            while cursor < len(text) and (text[cursor].isalnum() or text[cursor] == "_"):
+                cursor += 1
+            name = text[name_start:cursor]
+            while cursor < len(text) and text[cursor] in " \t":
+                cursor += 1
+            if not name or cursor >= len(text) or text[cursor] != "(":
+                pos = cursor
+                continue
+            cursor += 1
+            args_start = cursor
+            depth = 1
+            in_quote = None
+            while cursor < len(text) and depth > 0:
+                ch = text[cursor]
+                if in_quote:
+                    if ch == "\\" and cursor + 1 < len(text):
+                        cursor += 2
+                        continue
+                    if ch == in_quote:
+                        in_quote = None
+                else:
+                    if ch in ('"', "'"):
+                        in_quote = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                cursor += 1
+            if depth == 0:
+                args_str = text[args_start:cursor - 1]
+                end = text.find("]]", cursor)
+                if end != -1:
+                    results.append({"name": name, "args": self._parse_legacy_tool_args(args_str)})
+                    pos = end + 2
+                    continue
+            pos = cursor
+
         return results
+
+    def _execute_agent_tool(self, tool_name: str, tool_args: dict, personality, user_id: str, work_dir: str):
+        """Execute a single tool call, returning (result_text, optional_extra_event)."""
+        if tool_name == "git_undo":
+            return self.git_undo(user_id), None
+        if tool_name == "git_redo":
+            return self.git_redo(user_id), None
+        if tool_name == "git_status":
+            return self.git_status(user_id), None
+        if tool_name == "web_search":
+            query = str(tool_args.get("query", "")).strip()
+            if not query:
+                return "[ERROR] Search query is required.", None
+            res = get_web_context(query)
+            return res or "No web search results found.", None
+        if tool_name == "fetch_url":
+            url = str(tool_args.get("url", "")).strip()
+            return fetch_page_text(url), None
+        if tool_name == "generate_image":
+            prompt = str(tool_args.get("prompt", "")).strip()
+            if not prompt:
+                return "[ERROR] Image prompt is required.", None
+            msg, filename = self.draw(prompt)
+            extra = {"type": "image", "filename": filename, "prompt": prompt} if filename else None
+            return msg, extra
+        if tool_name == "generate_pdf":
+            title = str(tool_args.get("title", "")).strip()
+            content = str(tool_args.get("content", "")).strip()
+            filename_arg = tool_args.get("filename")
+            msg, out_name = self.create_pdf(title, content, filename_arg)
+            extra = {"type": "pdf", "filename": out_name, "title": title, "url": f"/pdfs/{out_name}"} if out_name else None
+            return msg, extra
+        return personality.execute_tool(tool_name, tool_args, work_dir), None
 
     def _handle_tool_calls(self, response: str, state: dict, user_id: str, sid: str):
         """Post-process response for tool calls, execute them, and return follow-up context."""
@@ -334,16 +517,14 @@ class LocalDoremonMaster:
             tool_name = tc["name"]
             tool_args = tc["args"]
 
-            if tool_name == "git_undo":
-                result = self.git_undo(user_id)
-                tool_results.append(f"Tool '{tool_name}' executed:\n{result}")
-            elif tool_name == "git_redo":
-                result = self.git_redo(user_id)
-                tool_results.append(f"Tool '{tool_name}' executed:\n{result}")
-            elif tool_name == "git_status":
-                result = self.git_status(user_id)
-                tool_results.append(f"Tool '{tool_name}' executed:\n{result}")
-            elif tool_name in personality.requires_approval:
+            schemas = getattr(personality, "tools", [])
+            valid, err_msg = validate_tool_call(tool_name, tool_args, schemas)
+            if not valid:
+                yield {"type": "tool_status", "tool": tool_name, "status": "error", "detail": err_msg}
+                tool_results.append(f"Invalid tool call '{tool_name}': {err_msg}")
+                continue
+
+            if tool_name in personality.requires_approval:
                 req_id = uuid.uuid4().hex
                 event = threading.Event()
                 with self._approval_lock:
@@ -354,15 +535,42 @@ class LocalDoremonMaster:
                         "tool": tool_name,
                         "event": event,
                     }
-                yield {"type": "approval", "req_id": req_id, "tool": tool_name, "args": tool_args}
+                try:
+                    yield {"type": "approval", "req_id": req_id, "tool": tool_name, "args": tool_args}
 
-                event.wait()
+                    deadline = time.monotonic() + APPROVAL_TIMEOUT
+                    timed_out = False
+                    cancelled = False
+                    while not event.is_set():
+                        if self._check_cancelled(sid):
+                            cancelled = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        event.wait(timeout=min(0.25, remaining))
 
-                with self._approval_lock:
-                    approved = self.pending_approvals[req_id]["approved"]
+                    with self._approval_lock:
+                        entry = self.pending_approvals.get(req_id)
+                        approved = bool(entry and entry["approved"])
+                finally:
+                    with self._approval_lock:
+                        self.pending_approvals.pop(req_id, None)
 
-                if approved:
-                    result = personality.execute_tool(tool_name, tool_args, work_dir)
+                if cancelled:
+                    yield {"type": "approval_result", "approved": False, "reason": "cancelled"}
+                    tool_results.append(f"Tool '{tool_name}' was cancelled by the user.")
+                elif timed_out:
+                    yield {"type": "approval_result", "approved": False, "reason": "timeout"}
+                    tool_results.append(f"Tool '{tool_name}' timed out waiting for user approval.")
+                elif approved:
+                    yield {"type": "tool_status", "tool": tool_name, "status": "running"}
+                    result, extra_event = self._execute_agent_tool(tool_name, tool_args, personality, user_id, work_dir)
+                    if extra_event:
+                        yield extra_event
+                    status = "error" if str(result).startswith("[ERROR]") else "done"
+                    yield {"type": "tool_status", "tool": tool_name, "status": status}
                     yield {"type": "approval_result", "approved": True, "result": result[:300]}
                     tool_results.append(f"Tool '{tool_name}' executed:\n{result}")
                 else:
@@ -370,7 +578,12 @@ class LocalDoremonMaster:
                     tool_results.append(f"Tool '{tool_name}' was denied by the user.")
             else:
                 try:
-                    result = personality.execute_tool(tool_name, tool_args, work_dir)
+                    yield {"type": "tool_status", "tool": tool_name, "status": "running"}
+                    result, extra_event = self._execute_agent_tool(tool_name, tool_args, personality, user_id, work_dir)
+                    if extra_event:
+                        yield extra_event
+                    status = "error" if str(result).startswith("[ERROR]") else "done"
+                    yield {"type": "tool_status", "tool": tool_name, "status": status}
                     tool_results.append(f"Tool '{tool_name}' executed:\n{result}")
                 except ValueError as e:
                     tool_results.append(f"Error executing '{tool_name}': {e}")
@@ -395,11 +608,175 @@ class LocalDoremonMaster:
             event = self._cancel_events.get(session_id)
             return event is not None and event.is_set()
 
+    def _get_vision_capable_models(self, limit: int = 5) -> list[str]:
+        candidates = []
+        for entry in self.provider_manager.list_cloud_models():
+            full_id = f"{entry['provider']}:{entry['model']}"
+            try:
+                p = self.provider_manager.get_provider(full_id)
+                if getattr(p, "supports_vision", False) or getattr(p, "supports_native_pdf", False):
+                    candidates.append(full_id)
+            except Exception:
+                continue
+            if len(candidates) >= limit:
+                break
+        return candidates
+
+    def _get_relevant_attachments(self, state: dict, sid: str, user_msg: str, attachments: str | None) -> list[dict]:
+        session_atts = state.get("sessions", {}).get(sid, {}).get("attachments", [])
+        if not session_atts:
+            return []
+
+        if attachments:
+            wanted = {name.strip().lower() for name in attachments.split(",") if name.strip()}
+            matched = [
+                att for att in session_atts
+                if str(att.get("filename", "")).lower() in wanted
+                or str(att.get("displayName", "")).lower() in wanted
+            ]
+            if matched:
+                return matched
+            return session_atts[-1:]
+
+        low = user_msg.lower()
+        file_hints = (
+            "this file", "that file", "the file", "this pdf", "that pdf", "the pdf",
+            "pdf", "this document", "that document", "the document", "uploaded file",
+            "attached file", "inside that file", "inside the file", "resume", "cv",
+            "report", "paper", "contract", "invoice", "summarize", "summary",
+            "overview", "what is in", "what does it say", "explain this", "read this",
+            "this image", "the image", "this picture", "this photo", "screenshot",
+            "this code", "the code", "this script",
+        )
+        if any(h in low for h in file_hints):
+            return session_atts
+        matched_by_name = []
+        for att in session_atts:
+            dname = str(att.get("displayName", "")).lower()
+            stem = os.path.splitext(dname)[0]
+            if dname and (dname in low or (len(stem) >= 3 and stem in low)):
+                matched_by_name.append(att)
+        return matched_by_name
+
+    def _build_pdf_context(
+        self,
+        state: dict,
+        sid: str,
+        user_msg: str,
+        attachments: str | None,
+        provider,
+    ) -> tuple[str, list[dict], list[str]]:
+        """Build grounded context for PDF, text/code, and image attachments."""
+        relevant_atts = self._get_relevant_attachments(state, sid, user_msg, attachments)
+        if not relevant_atts:
+            return "", [], []
+
+        uploads_dir = os.path.join(BASE_DIR, "uploads")
+        per_doc_budget = max(2000, MAX_DOC_CONTEXT_CHARS // max(1, len(relevant_atts)))
+        sections: list[str] = []
+        media: list[dict] = []
+        unreadable: list[str] = []
+        text_exts = {
+            ".txt", ".py", ".js", ".ts", ".html", ".css", ".json", ".md",
+            ".csv", ".xml", ".yaml", ".yml", ".sh", ".bat", ".ps1",
+        }
+        image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+        for att in relevant_atts:
+            fname = str(att.get("filename", ""))
+            display_name = str(att.get("displayName", fname))
+            ext = os.path.splitext(fname)[1].lower()
+            try:
+                file_path = resolve_within(uploads_dir, os.path.join(uploads_dir, fname))
+            except ValueError:
+                continue
+            if not os.path.isfile(file_path):
+                continue
+
+            if ext == ".pdf" or att.get("type") == "pdf":
+                cached = load_cached_text(file_path)
+                if cached and cached.strip():
+                    snippet = select_relevant_chunks(cached, user_msg, max_chars=per_doc_budget)
+                    sections.append(f"[Extracted PDF: {display_name}]\n{snippet}")
+                    continue
+
+                extracted = extract_pdf_text(file_path)
+                if extracted["status"] == "ok" and extracted["text"].strip():
+                    try:
+                        cache_extracted_text(file_path, extracted["text"])
+                    except OSError:
+                        pass
+                    snippet = select_relevant_chunks(extracted["text"], user_msg, max_chars=per_doc_budget)
+                    sections.append(f"[Extracted PDF: {display_name}]\n{snippet}")
+                    continue
+
+                if extracted["status"] == "scanned":
+                    if getattr(provider, "supports_native_pdf", False):
+                        try:
+                            with open(file_path, "rb") as fh:
+                                media.append({
+                                    "mime_type": "application/pdf",
+                                    "data": fh.read(),
+                                    "filename": display_name,
+                                })
+                            sections.append(f"[Attached Scanned PDF: {display_name} — sent directly as PDF document]")
+                            continue
+                        except OSError:
+                            pass
+                    if getattr(provider, "supports_vision", False):
+                        try:
+                            png_pages = render_pdf_pages(file_path, max_pages=MAX_PDF_VISION_PAGES)
+                            for idx, img_bytes in enumerate(png_pages, start=1):
+                                media.append({
+                                    "mime_type": "image/png",
+                                    "data": img_bytes,
+                                    "filename": f"{display_name}_page_{idx}.png",
+                                })
+                            if png_pages:
+                                sections.append(
+                                    f"[Attached Scanned PDF: {display_name} — sent {len(png_pages)} page image(s) for visual reading]"
+                                )
+                                continue
+                        except Exception:
+                            pass
+                    unreadable.append(display_name)
+                elif extracted["status"] == "error":
+                    unreadable.append(display_name)
+
+            elif ext in text_exts or att.get("type") == "text":
+                try:
+                    with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                        content = fh.read()
+                    if content.strip():
+                        snippet = select_relevant_chunks(content, user_msg, max_chars=per_doc_budget)
+                        sections.append(f"[Attached File: {display_name}]\n{snippet}")
+                except OSError:
+                    unreadable.append(display_name)
+
+            elif ext in image_exts or att.get("type") == "image":
+                if getattr(provider, "supports_vision", False):
+                    try:
+                        mime = mimetypes.guess_type(file_path)[0] or "image/png"
+                        with open(file_path, "rb") as fh:
+                            media.append({
+                                "mime_type": mime,
+                                "data": fh.read(),
+                                "filename": display_name,
+                            })
+                        sections.append(f"[Attached Image: {display_name} — sent for visual reading]")
+                    except OSError:
+                        unreadable.append(display_name)
+                else:
+                    unreadable.append(display_name)
+
+        return "\n\n---\n\n".join(sections), media, unreadable
+
     def chat_stream(self, user_id: str, user_msg: str, session_id: str = None, attachments: str = None):
         user_msg = user_msg.strip()
         if not user_msg and not attachments:
             return
 
+        raw_user_msg = user_msg
         if attachments:
             file_list = attachments.split(',')
             user_msg = f"[Attached files: {', '.join(file_list)}]\n{user_msg}"
@@ -409,28 +786,107 @@ class LocalDoremonMaster:
         model = state["model"]
         stm = self._get_stm(user_id, sid)
 
+        if not attachments:
+            img_prompt = extract_image_prompt(user_msg)
+            if img_prompt:
+                try:
+                    msg, filename = self.draw(img_prompt)
+                    yield json.dumps({"token": msg})
+                    if filename:
+                        yield json.dumps({"type": "image", "filename": filename, "prompt": img_prompt})
+                    stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": msg}])
+                    if len(stm) > STM_WINDOW:
+                        del stm[:-STM_WINDOW]
+                    self.save_session(user_id, sid)
+                except Exception as e:
+                    yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
+                return
+
         personality = self.get_active_personality(user_id)
         work_dir = state.get("work_dir", "")
 
-        # Build context
-        user_vec = _embed(user_msg) if True else None
-        refers_to_file = any(t in user_msg.lower() for t in ["this file", "that file", "the pdf", "the document", "uploaded file", "inside that file"])
-        is_general_query = any(t in user_msg.lower() for t in ["what is in", "summary", "overview", "everything", "list all"])
+        try:
+            provider = self.provider_manager.get_provider(model)
+        except Exception as e:
+            yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
+            return
 
-        recall_limit = 20 if is_general_query else 3
-        past_context = self.db.recall(user_id=user_id, query_vector=user_vec, limit=recall_limit) if user_vec else ""
+        # Unified deterministic TurnPlan (intent, entities, context budgets)
+        session_atts = state.get("sessions", {}).get(sid, {}).get("attachments", [])
+        turn_plan = plan_turn(
+            raw_user_msg or user_msg,
+            has_attachments=bool(attachments),
+            has_session_docs=bool(session_atts),
+            personality_id=getattr(personality, "id", "standard"),
+            total_budget=MAX_DOC_CONTEXT_CHARS,
+        )
 
-        if refers_to_file:
-            session_context = self.db.recall_by_session(user_id, sid, limit=15)
-            if session_context:
-                past_context = f"{past_context}\n\n[Most Recent Documents]:\n{session_context}" if past_context else session_context
+        # Tier 1-4 attachment context resolution (PDFs, text/code, images)
+        doc_context, media_items, unreadable_pdfs = self._build_pdf_context(
+            state, sid, raw_user_msg or user_msg, attachments, provider
+        )
 
-        should_search = any(t in user_msg.lower() for t in ["search", "who is", "city"]) or (not past_context.strip() and not is_general_query and not refers_to_file)
+        if unreadable_pdfs and not doc_context and not media_items:
+            names = ", ".join(unreadable_pdfs)
+            vision_models = self._get_vision_capable_models()
+            suggestion = (
+                f"\n\nConfigured vision/PDF-capable models you can switch to: {', '.join(vision_models)}"
+                if vision_models
+                else "\n\nAdd a vision/PDF-capable provider (Gemini, Claude, or OpenAI) under **Providers** to read scanned PDFs."
+            )
+            notice = (
+                f"I cannot visually read **{names}** with the active model (`{model}`) because it is "
+                "image-based or a scanned PDF (no selectable text layer) and this model does not support visual/PDF input."
+                f"{suggestion}"
+            )
+            yield json.dumps({"token": notice})
+            stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": notice}])
+            if len(stm) > STM_WINDOW:
+                del stm[:-STM_WINDOW]
+            self.save_session(user_id, sid)
+            return
+
+        # Build context using TurnPlan budgets (never pollutes ChromaDB when embeddings are offline)
+        user_vec = embed_or_none(user_msg)
+        context_parts: list[str] = []
+
+        if getattr(personality, "id", "") == "coding_agent" and work_dir and os.path.isdir(work_dir):
+            proj_map = build_project_map(work_dir)
+            if proj_map:
+                context_parts.append(proj_map)
+
+        if doc_context:
+            context_parts.append(
+                "IMPORTANT: The document content below was ALREADY extracted or attached from the user's file(s). "
+                "Answer directly using this content; do NOT say you cannot read or access uploaded files.\n\n"
+                f"{doc_context}"
+            )
+
+        recall_limit = 20 if turn_plan.is_summary else 3
+        past_recall = self.db.recall(user_id=user_id, query_vector=user_vec, limit=recall_limit) if user_vec else ""
+        if past_recall and past_recall != "No past memory available yet.":
+            mem_budget = turn_plan.budgets.get("memory", MAX_DOC_CONTEXT_CHARS)
+            context_parts.append(past_recall[:mem_budget])
+
+        if not doc_context and not media_items and turn_plan.refers_to_files:
+            session_docs = self.db.recall_by_session(user_id, sid, limit=15, role="system_document")
+            if session_docs:
+                context_parts.append(f"[Most Recent Documents]:\n{session_docs}")
+
+        should_search = turn_plan.explicit_web_search or (
+            not doc_context
+            and not media_items
+            and turn_plan.needs_web_search
+        )
         if should_search:
-            web_data = get_web_context(user_msg)
+            web_data = get_web_context(raw_user_msg or user_msg)
             if web_data:
-                past_context = f"Web:\n{web_data}"
-                self.db.remember(role="system_document", content=f"Learned from Web:\n{web_data}", user_id=user_id, session_id=sid)
+                web_budget = turn_plan.budgets.get("web", 6000) or 6000
+                context_parts.append(f"Web:\n{web_data[:web_budget]}")
+                if user_vec:
+                    self.db.remember(role="system_document", content=f"Learned from Web:\n{web_data}", user_id=user_id, session_id=sid)
+
+        past_context = "\n\n".join(context_parts)
 
         # Build personality-aware system prompt
         sys_template = personality.system_prompt
@@ -438,10 +894,10 @@ class LocalDoremonMaster:
         active_context = [{"role": "system", "content": sys_prompt}] + stm + [{"role": "user", "content": user_msg}]
 
         try:
-            provider = self.provider_manager.get_provider(model)
             full_response = ""
             tool_loop_count = 0
             was_cancelled = False
+            seen_call_counts: dict[str, int] = {}
 
             while True:
                 if tool_loop_count >= MAX_TOOL_CALL_LOOPS:
@@ -450,28 +906,63 @@ class LocalDoremonMaster:
                 tool_loop_count += 1
 
                 ans_chunks = []
-                stream = provider.chat_stream(messages=active_context, stream=True)
+                call_media = media_items if tool_loop_count == 1 and media_items else None
+                stream_kwargs = {"messages": active_context, "stream": True, "media": call_media}
+                if getattr(provider, "supports_native_tools", False):
+                    call_tools = getattr(personality, "tools", None) or None
+                    if call_tools:
+                        stream_kwargs["tools"] = call_tools
+                stream = provider.chat_stream(**stream_kwargs)
                 for chunk in stream:
                     if self._check_cancelled(sid):
                         was_cancelled = True
                         yield json.dumps({"token": "\n\n[Response cancelled by user]"})
                         break
                     ans_chunks.append(chunk)
-                    yield json.dumps({"token": chunk})
+                    # Do not leak synthetic native tool_call JSON blocks as visible user tokens
+                    if not chunk.lstrip().startswith("```tool_call"):
+                        yield json.dumps({"token": chunk})
 
                 response_text = "".join(ans_chunks).strip()
-                full_response += response_text
+                visible_text = strip_tool_call_blocks(response_text)
+                if visible_text:
+                    full_response = f"{full_response}\n{visible_text}".strip() if full_response else visible_text
+
+                # Detect repeated identical tool calls before re-executing
+                parsed_calls = self._parse_tool_calls(response_text)
+                if not parsed_calls:
+                    break
+
+                call_sig = json.dumps(parsed_calls, sort_keys=True)
+                seen_call_counts[call_sig] = seen_call_counts.get(call_sig, 0) + 1
+                if seen_call_counts[call_sig] >= 3:
+                    yield json.dumps({
+                        "token": "\n\n[SYSTEM] Stopped repeated identical tool call loop. Try rephrasing or switching models."
+                    })
+                    break
+
+                if seen_call_counts[call_sig] == 2:
+                    active_context.append({"role": "assistant", "content": response_text})
+                    active_context.append({
+                        "role": "user",
+                        "content": (
+                            "[SYSTEM NOTICE] You already executed that EXACT tool call with the same arguments "
+                            "and already received the result above. Do NOT call it again. "
+                            "Proceed immediately to the next step (e.g. call write_file/patch_file) "
+                            "or provide your final answer to the user."
+                        ),
+                    })
+                    continue
 
                 # Check for tool calls
                 gen = self._handle_tool_calls(response_text, state, user_id, sid)
                 follow_up_text = None
                 for event in gen:
                     if isinstance(event, dict):
-                        # Yield approval/result events
                         yield json.dumps(event)
-                        if event.get("type") == "approval_result":
+                        if event.get("type") == "approval_result" and follow_up_text is None:
                             if event.get("approved"):
-                                follow_up_text = f"Tool executed successfully."
+                                follow_up_text = "Tool executed successfully."
                             else:
                                 follow_up_text = "Tool execution was denied."
                     else:
@@ -480,19 +971,29 @@ class LocalDoremonMaster:
                 if follow_up_text is None:
                     break
 
-                # Feed tool results back to LLM
+                # Feed tool results back as a user message so ALL providers (incl. Groq/Llama)
+                # reliably consume the result instead of ignoring mid-conversation system roles.
                 active_context.append({"role": "assistant", "content": response_text})
-                active_context.append({"role": "system", "content": f"Tool result:\n{follow_up_text}\n\nNow respond to the user with the result."})
+                active_context.append({
+                    "role": "user",
+                    "content": (
+                        "[TOOL RESULT — already executed; do NOT repeat identical calls]\n"
+                        f"{follow_up_text}\n\n"
+                        "Continue with the user's task using this result (for example, create the requested "
+                        "files with write_file, or summarize the outcome for the user)."
+                    ),
+                })
                 # Loop continues for follow-up
 
-            # Save session (skip if cancelled)
+            # Save session (skip if cancelled) — strip raw tool_call blocks from persisted reply
             if not was_cancelled:
-                stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": full_response}])
+                clean_reply = strip_tool_call_blocks(full_response) or full_response
+                stm.extend([{"role": "user", "content": user_msg}, {"role": "assistant", "content": clean_reply}])
                 if len(stm) > STM_WINDOW:
                     del stm[:-STM_WINDOW]
                 self.save_session(user_id, sid)
                 self.db.remember("user", user_msg, user_id=user_id, session_id=sid, precomputed_vector=user_vec)
-                self.db.remember("assistant", full_response, user_id=user_id, session_id=sid)
+                self.db.remember("assistant", clean_reply, user_id=user_id, session_id=sid)
 
         except ProviderError as e:
             if e.code == CONTEXT_LENGTH_EXCEEDED and len(stm) > 2:
@@ -501,7 +1002,7 @@ class LocalDoremonMaster:
                 self.save_session(user_id, sid)
                 yield json.dumps({"token": f"\n[SYSTEM] Please resend your message. Context was trimmed to fit."})
             else:
-                yield json.dumps({"token": f"\n[{e.code}] {sanitize_error(str(e))}"})
+                yield json.dumps({"token": f"\n{sanitize_error(str(e))}"})
         except Exception as e:
             yield json.dumps({"token": f"[ERROR] {sanitize_error(str(e))}"})
         finally:
@@ -511,8 +1012,14 @@ class LocalDoremonMaster:
     def read_legal_pdf(self, path: str, user_id: str, session_id: str):
         return ingest_pdf(path, self.db, user_id, session_id)
 
+    def read_legal_pdf_detailed(self, path: str, user_id: str, session_id: str) -> dict:
+        return ingest_pdf_detailed(path, self.db, user_id, session_id)
+
     def draw(self, prompt: str, seed=None):
         return self.img_service.draw(prompt, seed)
+
+    def create_pdf(self, title: str, content: str, filename: str | None = None):
+        return generate_pdf(title, content, filename=filename)
 
     def _shutdown(self):
         self.img_service.unload()

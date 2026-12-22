@@ -16,29 +16,45 @@ class ChromaMemoryDB:
         )
         print(f"[OK] ChromaDB Online. Collection count: {self.collection.count()}")
 
-    def remember(self, role: str, content: str, user_id: str, session_id: str, batch: bool = False, precomputed_vector: list | None = None) -> dict | None:
+    def remember(
+        self,
+        role: str,
+        content: str,
+        user_id: str,
+        session_id: str,
+        batch: bool = False,
+        precomputed_vector: list | None = None,
+        extra_metadata: dict | None = None,
+    ) -> dict | None:
         try:
             vector = precomputed_vector if precomputed_vector is not None else _embed(content)
         except Exception as e:
             print(f"   [ERROR] Embedding failed: {e}")
             return None
 
+        if not vector:
+            return None
+
         record_id = uuid.uuid4().hex
-        
         metadata = {
             "role": role,
             "user_id": user_id,
-            "session_id": session_id
+            "session_id": session_id,
         }
-        
-        self.collection.add(
-            ids=[record_id],
-            embeddings=[vector],
-            documents=[content],
-            metadatas=[metadata]
-        )
-        
-        return {"id": record_id, "role": role, "content": content, "vector": vector}
+        if extra_metadata:
+            for k, v in extra_metadata.items():
+                if v is not None:
+                    metadata[k] = v
+
+        if not batch:
+            self.collection.add(
+                ids=[record_id],
+                embeddings=[vector],
+                documents=[content],
+                metadatas=[metadata]
+            )
+
+        return {"id": record_id, "role": role, "content": content, "vector": vector, "metadata": metadata}
 
     def batch_save(self, records: list[dict], user_id: str, session_id: str):
         if not records: return
@@ -47,17 +63,40 @@ class ChromaMemoryDB:
         documents = []
         metadatas = []
         for rec in records:
-            ids.append(uuid.uuid4().hex)
+            ids.append(rec.get("id") or uuid.uuid4().hex)
             embeddings.append(rec["vector"])
             documents.append(rec["content"])
-            metadatas.append({"role": rec.get("role", ""), "user_id": user_id, "session_id": session_id})
-        
+            meta = {"role": rec.get("role", ""), "user_id": user_id, "session_id": session_id}
+            if rec.get("metadata"):
+                meta.update(rec["metadata"])
+            metadatas.append(meta)
+
         self.collection.add(
             ids=ids,
             embeddings=embeddings,
             documents=documents,
             metadatas=metadatas
         )
+
+    def has_file_hash(self, user_id: str, file_hash: str) -> bool:
+        """Check whether a document with the exact SHA-256 hash is already stored."""
+        if not file_hash:
+            return False
+        try:
+            results = self.collection.get(
+                where={"$and": [{"user_id": user_id}, {"file_hash": file_hash}]},
+                limit=1,
+            )
+            return bool(results and results.get("ids"))
+        except Exception:
+            return False
+
+    def delete_by_metadata(self, where: dict):
+        """Delete records matching a Chroma metadata filter."""
+        try:
+            self.collection.delete(where=where)
+        except Exception:
+            pass
 
     def recall(self, user_id: str, current_query: str | None = None, query_vector: list | None = None, limit: int = 3) -> str:
         try:
@@ -125,11 +164,14 @@ class ChromaMemoryDB:
         except Exception:
             return []
 
-    def recall_by_session(self, user_id: str, session_id: str, limit: int = 10) -> str:
-        """Fetches the most recent documents for a specific session without similarity search."""
+    def recall_by_session(self, user_id: str, session_id: str, limit: int = 10, role: str | None = None) -> str:
+        """Fetches recent documents for a specific session without similarity search."""
         try:
+            clauses = [{"user_id": user_id}, {"session_id": session_id}]
+            if role:
+                clauses.append({"role": role})
             results = self.collection.get(
-                where={"$and": [{"user_id": user_id}, {"session_id": session_id}]},
+                where={"$and": clauses},
                 limit=limit
             )
             if not results or not results.get("documents"):

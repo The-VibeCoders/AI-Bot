@@ -21,3 +21,5 @@ httpx
 mistralai
 cohere
 huggingface_hub
+cryptography
+pymupdf

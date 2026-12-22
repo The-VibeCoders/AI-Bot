@@ -18,10 +18,10 @@ def generate_thumbnail(pdf_path: str) -> str | None:
         return f"/static/thumbnails/{os.path.basename(thumb_path)}"
 
     try:
-        import fitz
-        doc = fitz.open(pdf_path)
+        import pymupdf
+        doc = pymupdf.open(pdf_path)
         page = doc[0]
-        pix = page.get_pixmap(matrix=fitz.Matrix(0.25, 0.25))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(0.25, 0.25))
         pix.save(thumb_path)
         doc.close()
         return f"/static/thumbnails/{os.path.basename(thumb_path)}"
@@ -46,8 +46,8 @@ def get_pdf_info(pdf_path: str) -> dict:
     info["has_thumbnail"] = os.path.exists(thumb_url)
 
     try:
-        import fitz
-        doc = fitz.open(pdf_path)
+        import pymupdf
+        doc = pymupdf.open(pdf_path)
         info["page_count"] = len(doc)
         doc.close()
     except Exception:

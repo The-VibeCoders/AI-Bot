@@ -10,9 +10,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.core.agent import LocalDoremonMaster
-from app.core.config import BASE_DIR, LOCAL_USER
+from app.core.config import ALLOWED_ORIGINS, BASE_DIR, HOST, IMAGES_DIR, LOCAL_USER, PDFS_DIR, PORT
 from app.core.providers import key_store
-from app.core.security import get_current_user_id
+from app.core.providers.base import sanitize_error
+from app.core.security import get_current_user_id, is_valid_session_id, resolve_within, safe_filename
 from app.services.image_editing import image_editor
 from app.services import pdf_preview
 import httpx
@@ -23,7 +24,7 @@ app = FastAPI(title="Doremon Local AI Modular", version="3.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -102,18 +103,22 @@ def add_model(req: ModelAddRequest):
             return {"message": f"Successfully pulled model {req.model_id}"}
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to pull model: {e}")
+        finally:
+            bot.invalidate_model_cache()
     else:
         pinfo = bot.provider_manager.list_providers()
         known = {p["name"] for p in pinfo}
         if req.provider not in known:
             raise HTTPException(status_code=400, detail=f"Provider '{req.provider}' not found. Add it first via POST /providers/add")
         bot.provider_manager.save_key(req.provider, req.model_id, req.api_key)
+        bot.invalidate_model_cache()
         return {"message": f"Added {req.provider}:{req.model_id}"}
 
 @app.post("/models/remove")
 def remove_model(req: RemoveModelRequest):
     ok = bot.provider_manager.remove_model(req.model_id)
     if ok:
+        bot.invalidate_model_cache()
         return {"message": f"Removed {req.model_id}"}
     raise HTTPException(status_code=404, detail="Model not found")
 
@@ -126,28 +131,36 @@ def add_provider(req: ProviderAddRequest):
     name = req.name.strip().lower()
     if not name:
         raise HTTPException(status_code=400, detail="Provider name required")
-    if name in ("ollama", "openai", "anthropic", "gemini"):
-        raise HTTPException(status_code=400, detail=f"Cannot override built-in provider '{name}'")
-    supported = ("openai", "anthropic", "openai_compatible", "gemini")
+    if name == "ollama":
+        raise HTTPException(status_code=400, detail="Cannot override built-in local provider 'ollama'")
+    supported = ("openai", "anthropic", "openai_compatible", "gemini", "mistral", "cohere")
     if req.type not in supported:
         raise HTTPException(status_code=400, detail=f"Unsupported provider type '{req.type}'. Supported: {', '.join(supported)}")
-    bot.provider_manager.save_provider(name, req.type, req.api_key, req.base_url)
+    if req.type == "openai_compatible" and not (req.base_url and req.base_url.strip()):
+        raise HTTPException(status_code=400, detail="Base URL is required for openai_compatible providers")
+    bot.provider_manager.save_provider(name, req.type, req.api_key, req.base_url.strip() if req.base_url else None)
     detected = []
+    warning = None
     try:
-        detected = bot.provider_manager.detect_models(req.type, req.api_key, req.base_url)
+        detected = bot.provider_manager.detect_models(req.type, req.api_key, req.base_url.strip() if req.base_url else None)
         for m in detected:
             key_store.save_key(name, m, req.api_key)
-    except Exception:
-        pass
-    return {"message": f"Provider '{name}' added", "name": name, "type": req.type, "detected_models": detected}
+    except Exception as e:
+        warning = sanitize_error(str(e))
+    bot.invalidate_model_cache()
+    resp = {"message": f"Provider '{name}' added", "name": name, "type": req.type, "detected_models": detected}
+    if warning:
+        resp["warning"] = warning
+    return resp
 
 @app.post("/providers/remove")
 def remove_provider(name: str = Query(...)):
     name = name.strip().lower()
-    if name in ("ollama", "openai", "anthropic", "gemini"):
-        raise HTTPException(status_code=400, detail=f"Cannot remove built-in provider '{name}'")
+    if name == "ollama":
+        raise HTTPException(status_code=400, detail="Cannot remove built-in local provider 'ollama'")
     ok = bot.provider_manager.remove_provider(name)
     if ok:
+        bot.invalidate_model_cache()
         return {"message": f"Provider '{name}' removed"}
     raise HTTPException(status_code=404, detail=f"Provider '{name}' not found")
 
@@ -203,6 +216,7 @@ def pull_ollama_model(model_id: str = Query(...)):
         try:
             import ollama
             ollama.pull(model_id)
+            bot.invalidate_model_cache()
         except Exception as e:
             # Log error but don't crash the background thread
             print(f"Error pulling model {model_id}: {e}")
@@ -214,29 +228,57 @@ def pull_ollama_model(model_id: str = Query(...)):
     return {"message": f"Pull started for {model_id}. This may take a while."}
 
 SUPPORTED_UPLOAD_EXTS = {'.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.txt', '.py', '.js', '.ts', '.html', '.css', '.json', '.md', '.csv', '.xml', '.yaml', '.yml', '.sh', '.bat', '.ps1'}
+UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
+
+
+def _validate_image_filepath(filepath: str) -> str:
+    """Allow image operations only on image files inside temp, uploads, or images library."""
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext not in image_editor.SUPPORTED_FORMATS:
+        raise HTTPException(status_code=400, detail="Unsupported image format")
+    for allowed_dir in (tempfile.gettempdir(), UPLOADS_DIR, IMAGES_DIR):
+        try:
+            return resolve_within(allowed_dir, filepath)
+        except ValueError:
+            continue
+    raise HTTPException(status_code=400, detail="File path is outside allowed directories")
+
 
 @app.post("/upload")
 async def upload_file(file: UploadFile = File(...), session_id: str = Query(None)):
     if session_id in ("null", "undefined", ""):
         session_id = None
 
-    ext = os.path.splitext(file.filename)[1].lower()
+    try:
+        original_name = safe_filename(file.filename)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    ext = os.path.splitext(original_name)[1].lower()
     if ext not in SUPPORTED_UPLOAD_EXTS:
         return {"success": False, "message": f"Unsupported file type '{ext}'. Supported: {', '.join(sorted(SUPPORTED_UPLOAD_EXTS))}", "attachment": None}
 
-    filename = f"{uuid.uuid4().hex[:8]}_{file.filename}"
-    upload_path = os.path.join(BASE_DIR, "uploads", filename)
+    os.makedirs(UPLOADS_DIR, exist_ok=True)
+    filename = f"{uuid.uuid4().hex[:8]}_{original_name}"
+    try:
+        upload_path = resolve_within(UPLOADS_DIR, os.path.join(UPLOADS_DIR, filename))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid upload path")
 
     with open(upload_path, "wb") as fh:
         shutil.copyfileobj(file.file, fh)
 
     sid = session_id or bot.get_active_session(LOCAL_USER)
     msg = ""
-    attachment = bot.add_attachment(LOCAL_USER, filename, session_id=sid, display_name=file.filename)
+    attachment = bot.add_attachment(LOCAL_USER, filename, session_id=sid, display_name=original_name)
 
     if ext == ".pdf":
-        msg = bot.read_legal_pdf(upload_path, user_id=LOCAL_USER, session_id=sid)
+        ingest_info = bot.read_legal_pdf_detailed(upload_path, user_id=LOCAL_USER, session_id=sid)
+        msg = ingest_info["message"]
         pdf_info = pdf_preview.get_pdf_info(upload_path)
+        pdf_info["pdf_status"] = ingest_info["status"]
+        pdf_info["char_count"] = ingest_info["char_count"]
+        pdf_info["vectorized_chunks"] = ingest_info["vectorized_chunks"]
         thumb_url = pdf_preview.generate_thumbnail(upload_path)
         attachment["pdf_info"] = pdf_info
         attachment["thumbnail_url"] = thumb_url
@@ -245,24 +287,31 @@ async def upload_file(file: UploadFile = File(...), session_id: str = Query(None
         try:
             with open(upload_path, "r", encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
-            bot.db.remember("system_document", f"File: {file.filename}\n\n{content[:5000]}", user_id=LOCAL_USER, session_id=sid)
-            msg = f"📄 Read '{file.filename}' ({len(content)} bytes)"
+            stored = bot.db.remember("system_document", f"File: {original_name}\n\n{content[:5000]}", user_id=LOCAL_USER, session_id=sid)
+            suffix = " (vectorized)" if stored else " (cached for direct reading)"
+            msg = f"📄 Read '{original_name}' ({len(content)} bytes){suffix}"
         except Exception as e:
             msg = f"[ERROR] Failed to read file: {e}"
         attachment["type"] = "text"
     elif ext in {'.png', '.jpg', '.jpeg', '.gif', '.webp'}:
-        msg = f"🖼️ Image '{file.filename}' uploaded ({os.path.getsize(upload_path) / 1024:.1f} KB)"
+        msg = f"🖼️ Image '{original_name}' uploaded ({os.path.getsize(upload_path) / 1024:.1f} KB)"
         attachment["type"] = "image"
         attachment["thumbnail_url"] = f"/uploads/{filename}"
     else:
-        msg = f"📎 File '{file.filename}' uploaded ({os.path.getsize(upload_path) / 1024:.1f} KB)"
+        msg = f"📎 File '{original_name}' uploaded ({os.path.getsize(upload_path) / 1024:.1f} KB)"
 
     return {"success": not msg.startswith("[ERROR]"), "message": msg, "attachment": attachment}
 
 @app.get("/uploads/{filename}")
 def get_upload(filename: str):
-    filepath = os.path.join(BASE_DIR, "uploads", filename)
-    if os.path.exists(filepath):
+    try:
+        clean = safe_filename(filename)
+        if clean != filename:
+            raise ValueError("Invalid filename")
+        filepath = resolve_within(UPLOADS_DIR, os.path.join(UPLOADS_DIR, clean))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    if os.path.isfile(filepath):
         return FileResponse(filepath)
     raise HTTPException(status_code=404, detail="File not found")
 
@@ -305,6 +354,7 @@ async def upload_image(file: UploadFile = File(...), user_id: str = Depends(get_
 def edit_image(req: ImageEditRequest, user_id: str = Depends(get_current_user_id)):
     if not req.filepath:
         return {"success": False, "message": "filepath required"}
+    safe_path = _validate_image_filepath(req.filepath)
 
     color_tuple = None
     if req.color:
@@ -323,19 +373,19 @@ def edit_image(req: ImageEditRequest, user_id: str = Depends(get_current_user_id
             border_color_tuple = (0, 0, 0)
 
     actions = {
-        "resize": lambda: image_editor.resize(req.filepath, req.width or 800, req.height or 600),
-        "crop": lambda: image_editor.crop(req.filepath, req.x or 0, req.y or 0, req.width or 100, req.height or 100),
-        "rotate": lambda: image_editor.rotate(req.filepath, req.degrees or 90),
-        "flip_horizontal": lambda: image_editor.flip_horizontal(req.filepath),
-        "flip_vertical": lambda: image_editor.flip_vertical(req.filepath),
-        "blur": lambda: image_editor.blur(req.filepath, req.radius or 2),
-        "sharpen": lambda: image_editor.sharpen(req.filepath, req.factor or 1.5),
-        "brightness": lambda: image_editor.adjust_brightness(req.filepath, req.factor or 1.2),
-        "contrast": lambda: image_editor.adjust_contrast(req.filepath, req.factor or 1.2),
-        "grayscale": lambda: image_editor.grayscale(req.filepath),
-        "text": lambda: image_editor.add_text(req.filepath, req.text or "", req.x or 10, req.y or 10,
+        "resize": lambda: image_editor.resize(safe_path, req.width or 800, req.height or 600),
+        "crop": lambda: image_editor.crop(safe_path, req.x or 0, req.y or 0, req.width or 100, req.height or 100),
+        "rotate": lambda: image_editor.rotate(safe_path, req.degrees or 90),
+        "flip_horizontal": lambda: image_editor.flip_horizontal(safe_path),
+        "flip_vertical": lambda: image_editor.flip_vertical(safe_path),
+        "blur": lambda: image_editor.blur(safe_path, req.radius or 2),
+        "sharpen": lambda: image_editor.sharpen(safe_path, req.factor or 1.5),
+        "brightness": lambda: image_editor.adjust_brightness(safe_path, req.factor or 1.2),
+        "contrast": lambda: image_editor.adjust_contrast(safe_path, req.factor or 1.2),
+        "grayscale": lambda: image_editor.grayscale(safe_path),
+        "text": lambda: image_editor.add_text(safe_path, req.text or "", req.x or 10, req.y or 10,
                                               req.font_size or 24, color_tuple or (255, 255, 255)),
-        "border": lambda: image_editor.add_border(req.filepath, req.border_width or 5, border_color_tuple or (0, 0, 0)),
+        "border": lambda: image_editor.add_border(safe_path, req.border_width or 5, border_color_tuple or (0, 0, 0)),
     }
 
     if req.action not in actions:
@@ -348,7 +398,8 @@ def edit_image(req: ImageEditRequest, user_id: str = Depends(get_current_user_id
 
 @app.post("/image/ai-edit")
 def ai_edit_image(req: AIEditRequest, user_id: str = Depends(get_current_user_id)):
-    msg, filename = bot.img_service.edit_image(req.filepath, req.prompt, req.strength, req.seed, req.high_quality)
+    safe_path = _validate_image_filepath(req.filepath)
+    msg, filename = bot.img_service.edit_image(safe_path, req.prompt, req.strength, req.seed, req.high_quality)
     return {"success": bool(filename), "message": msg, "filename": filename}
 
 class DrawRequest(BaseModel):
@@ -362,7 +413,49 @@ def draw_image(req: DrawRequest, user_id: str = Depends(get_current_user_id)):
 
 @app.get("/images/{filename}")
 def get_image(filename: str):
-    return FileResponse(os.path.join(BASE_DIR, filename))
+    try:
+        clean = safe_filename(filename)
+        if clean != filename:
+            raise ValueError("Invalid filename")
+        if os.path.splitext(clean)[1].lower() not in image_editor.SUPPORTED_FORMATS:
+            raise ValueError("Unsupported image format")
+        filepath = resolve_within(IMAGES_DIR, os.path.join(IMAGES_DIR, clean))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid image filename")
+    if os.path.isfile(filepath):
+        return FileResponse(filepath)
+    raise HTTPException(status_code=404, detail="Image not found")
+
+
+class PdfGenerateRequest(BaseModel):
+    title: str
+    content: str
+    filename: str | None = None
+
+
+@app.post("/pdf/generate")
+def generate_pdf_route(req: PdfGenerateRequest, user_id: str = Depends(get_current_user_id)):
+    msg, filename = bot.create_pdf(req.title, req.content, req.filename)
+    return {
+        "success": bool(filename),
+        "message": msg,
+        "filename": filename,
+        "url": f"/pdfs/{filename}" if filename else None,
+    }
+
+
+@app.get("/pdfs/{filename}")
+def get_generated_pdf(filename: str):
+    try:
+        clean = safe_filename(filename)
+        if clean != filename or not clean.lower().endswith(".pdf"):
+            raise ValueError("Invalid PDF filename")
+        filepath = resolve_within(PDFS_DIR, os.path.join(PDFS_DIR, clean))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid PDF filename")
+    if os.path.isfile(filepath):
+        return FileResponse(filepath, media_type="application/pdf", filename=clean)
+    raise HTTPException(status_code=404, detail="PDF not found")
 
 @app.get("/memory/stats")
 def memory_stats(user_id: str = Depends(get_current_user_id)):
@@ -416,6 +509,8 @@ def load_session(session_id: str, user_id: str = Depends(get_current_user_id)):
                 if f in ("null.json", "undefined.json"):
                     os.remove(os.path.join(user_dir, f))
         return {"message": "Invalid session ID", "messages": []}
+    if not is_valid_session_id(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session ID")
     success = bot.load_session(user_id, session_id)
     if not success:
         return {"message": "Session not found."}
@@ -429,9 +524,11 @@ def load_session(session_id: str, user_id: str = Depends(get_current_user_id)):
 
 @app.delete("/sessions/{session_id}")
 def delete_session(session_id: str, user_id: str = Depends(get_current_user_id)):
+    if not is_valid_session_id(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session ID")
     user_dir = os.path.join(BASE_DIR, "sessions", user_id)
-    filepath = os.path.join(user_dir, f"{session_id}.json")
-    if os.path.exists(filepath):
+    filepath = resolve_within(user_dir, os.path.join(user_dir, f"{session_id}.json"))
+    if os.path.isfile(filepath):
         os.remove(filepath)
         return {"message": "Session deleted"}
     return {"message": "Session not found"}
@@ -501,9 +598,10 @@ def delete_project(project_id: str):
 
 @app.post("/approve/{req_id}")
 def approve_tool(req_id: str, req: ApproveRequest):
-    bot.approve_tool(req_id, req.approved)
+    if not bot.approve_tool(req_id, req.approved):
+        raise HTTPException(status_code=404, detail="Approval request not found or expired")
     return {"message": "Approval recorded"}
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=HOST, port=PORT)

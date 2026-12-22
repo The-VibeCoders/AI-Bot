@@ -664,20 +664,25 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 #input-box {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 24px;
-  padding: 12px 16px;
+  border-radius: 26px;
+  padding: 8px 10px;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
-  transition: border-color 0.2s;
-  min-height: 48px;
+  transition: border-color 0.2s, box-shadow 0.2s;
+  min-height: 52px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
 }
 
-#input-box:focus-within { border-color: var(--accent); }
+#input-box:focus-within {
+  border-color: var(--border-light);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.3);
+}
 
 #msg-input {
   flex: 1;
-  min-height: 20px;
+  min-height: 24px;
+  padding: 6px 2px;
   background: transparent;
   border: none;
   outline: none;
@@ -685,17 +690,166 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   font-family: var(--font-ui);
   font-size: 14px;
   resize: none;
-  max-height: 120px;
+  max-height: 160px;
   line-height: 1.5;
   overflow-y: auto;
 }
 
 #msg-input::placeholder { color: var(--text-muted); }
 
+/* Composer mode chips (e.g. Generate image) */
+#composer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 0 8px;
+}
+
+#composer-chips:empty { display: none; }
+
+.mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(138, 180, 248, 0.14);
+  border: 1px solid rgba(138, 180, 248, 0.35);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.mode-chip-close {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  opacity: 0.75;
+}
+
+.mode-chip-close:hover { opacity: 1; }
+
+/* Left-side + Attachments & Tools Menu */
+.attach-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+.attach-trigger-btn {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  border-radius: 50%;
+  width: 36px;
+  height: 36px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, color 0.15s, transform 0.2s ease;
+}
+
+.attach-trigger-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.attach-trigger-btn.open {
+  background: var(--surface-hover);
+  color: var(--text);
+  transform: rotate(45deg);
+}
+
+.attach-menu {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  min-width: 240px;
+  background: var(--panel);
+  border: 1px solid var(--border-light);
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  opacity: 0;
+  transform: translateY(6px) scale(0.98);
+  pointer-events: none;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.attach-menu.open {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.attach-menu-item {
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  color: var(--text);
+  text-align: left;
+  font-family: var(--font-ui);
+  transition: background 0.12s;
+}
+
+.attach-menu-item:hover { background: var(--surface-hover); }
+
+.attach-menu-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: rgba(138, 180, 248, 0.08);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.attach-menu-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.attach-menu-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.attach-menu-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.attach-menu-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
+
 .input-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  flex-shrink: 0;
 }
 
 .input-btn {
@@ -711,9 +865,11 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 
 .input-btn:hover { background: var(--surface-hover); color: var(--text); }
 
+/* Single morphing Send / Stop button */
 .send-btn {
-  background: var(--accent);
-  color: #000;
+  position: relative;
+  background: var(--text);
+  color: #0a0a0f;
   border: none;
   border-radius: 50%;
   width: 36px;
@@ -722,31 +878,61 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 16px;
-  transition: all 0.15s;
+  transition: background 0.15s, transform 0.15s, opacity 0.15s;
 }
 
-.send-btn:hover { background: var(--accent-hover); transform: scale(1.05); }
-.send-btn:disabled { background: var(--border); cursor: not-allowed; transform: none; }
+.send-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+  transform: scale(1.05);
+}
 
-.input-upload-btn {
-  background: var(--accent);
-  color: #000;
-  border: none;
-  border-radius: 50%;
-  width: 36px;
-  height: 36px;
-  cursor: pointer;
+.send-btn:disabled {
+  background: var(--border);
+  color: var(--text-muted);
+  cursor: not-allowed;
+  transform: none;
+}
+
+.send-btn .btn-icon {
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 16px;
-  transition: all 0.15s;
-  margin-left: 4px;
+  transition: opacity 0.15s ease, transform 0.18s ease;
 }
 
-.input-upload-btn:hover { background: var(--accent-hover); transform: scale(1.05); }
-.input-upload-btn:disabled { background: var(--border); cursor: not-allowed; transform: none; }
+.send-btn .icon-send {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.send-btn .icon-stop {
+  opacity: 0;
+  transform: scale(0.6);
+  pointer-events: none;
+}
+
+.send-btn.is-streaming {
+  background: var(--text);
+  color: #0a0a0f;
+}
+
+.send-btn.is-streaming:hover {
+  background: var(--danger);
+  color: #0a0a0f;
+}
+
+.send-btn.is-streaming .icon-send {
+  opacity: 0;
+  transform: scale(0.6);
+  pointer-events: none;
+}
+
+.send-btn.is-streaming .icon-stop {
+  opacity: 1;
+  transform: scale(1);
+}
 
 .input-hint {
   text-align: center;

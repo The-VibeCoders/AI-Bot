@@ -115,6 +115,8 @@ const API = {
 // ── State ────────────────────────────────────────────────────────────
 let currentSessionId = null;
 let isStreaming = false;
+let activeBotBubble = null;
+let imageGenMode = false;
 let chatHistory = [];
 let currentEventSource = null;
 let pendingAttachments = [];
@@ -360,6 +362,7 @@ function renderPendingAttachments() {
 function removePendingAttachment(idx) {
   pendingAttachments.splice(idx, 1);
   renderPendingAttachments();
+  updateSendButtonState();
 }
 
 async function loadModels() {
@@ -579,18 +582,37 @@ function addAttachmentMessage(att) {
 }
 
 async function sendMessage() {
+  if (isStreaming) {
+    stopStreaming();
+    return;
+  }
+
   const text = msgInput.value.trim();
-  if ((!text && pendingAttachments.length === 0) || isStreaming) return;
+  if (!text && pendingAttachments.length === 0) return;
+
+  if (imageGenMode) {
+    setImageGenMode(false);
+    await generateImage(text);
+    return;
+  }
+
+  if (pendingAttachments.length === 0) {
+    const autoImgPrompt = extractImagePrompt(text);
+    if (autoImgPrompt) {
+      await generateImage(autoImgPrompt, text);
+      return;
+    }
+  }
   
   msgInput.value = '';
-  isStreaming = true;
-  sendBtn.disabled = true;
-  document.getElementById('stop-btn').style.display = 'inline-block';
+  autoResizeInput();
+  setStreamingState(true);
   
   // Add user message with any pending attachments
   addMessage('user', text, pendingAttachments);
   
   const botBubble = addMessage('bot', '');
+  activeBotBubble = botBubble;
   botBubble.setAttribute('data-raw', '');
   botBubble.classList.add('streaming');
   welcome.classList.add('hidden');
@@ -599,6 +621,7 @@ async function sendMessage() {
   const currentAttachments = [...pendingAttachments];
   pendingAttachments = [];
   renderPendingAttachments();
+  updateSendButtonState();
   
   try {
     const params = new URLSearchParams({ message: text });
@@ -614,10 +637,9 @@ async function sendMessage() {
     source.onmessage = (e) => {
       if (e.data === '[DONE]') {
         source.close();
-        isStreaming = false;
-        sendBtn.disabled = false;
-        document.getElementById('stop-btn').style.display = 'none';
+        setStreamingState(false);
         currentEventSource = null;
+        activeBotBubble = null;
         botBubble.classList.remove('streaming');
         renderCodeBlocks(botBubble);
         refreshSessions();
@@ -628,7 +650,44 @@ async function sendMessage() {
         if (d.token) {
           const raw = botBubble.getAttribute('data-raw') + d.token;
           botBubble.setAttribute('data-raw', raw);
-          botBubble.textContent = raw;
+          const cleanDisplay = raw.replace(/```tool_call[\s\S]*?```/gi, '').replace(/\[\[TOOL_CALL:[\s\S]*?\]\]/g, '').trim();
+          botBubble.textContent = cleanDisplay;
+        } else if (d.type === 'tool_status') {
+          if (d.status === 'running') {
+            showToast(`Running tool: ${d.tool}`);
+          } else if (d.status === 'error') {
+            showToast(`Tool error (${d.tool})`);
+          }
+        } else if (d.type === 'image' && d.filename) {
+          const img = document.createElement('img');
+          img.src = `/images/${d.filename}`;
+          img.style.maxWidth = '100%';
+          img.style.borderRadius = '8px';
+          img.style.marginTop = '12px';
+          botBubble.appendChild(img);
+        } else if (d.type === 'pdf' && d.filename) {
+          const card = document.createElement('div');
+          card.className = 'pdf-preview-card';
+          card.style.marginTop = '10px';
+          const icon = document.createElement('div');
+          icon.className = 'pdf-thumb pdf-thumb-placeholder';
+          icon.textContent = '📄';
+          const body = document.createElement('div');
+          body.className = 'pdf-card-body';
+          const name = document.createElement('div');
+          name.className = 'pdf-card-name';
+          name.textContent = d.title || d.filename;
+          const link = document.createElement('a');
+          link.className = 'pdf-open-btn';
+          link.href = d.url || `/pdfs/${d.filename}`;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.textContent = 'Download PDF';
+          body.appendChild(name);
+          body.appendChild(link);
+          card.appendChild(icon);
+          card.appendChild(body);
+          botBubble.appendChild(card);
         } else if (d.type === 'approval') {
           showApprovalDialog(d.req_id, d.tool, d.args);
         } else if (d.type === 'approval_result') {
@@ -643,10 +702,9 @@ async function sendMessage() {
     };
     source.onerror = () => {
       source.close();
-      isStreaming = false;
-      sendBtn.disabled = false;
-      document.getElementById('stop-btn').style.display = 'none';
+      setStreamingState(false);
       currentEventSource = null;
+      activeBotBubble = null;
       botBubble.classList.remove('streaming');
       if (!botBubble.getAttribute('data-raw')) {
         botBubble.textContent = 'Error: Failed to get response';
@@ -655,10 +713,9 @@ async function sendMessage() {
       refreshSessions();
     };
   } catch(e) {
-    isStreaming = false;
-    sendBtn.disabled = false;
-    document.getElementById('stop-btn').style.display = 'none';
+    setStreamingState(false);
     currentEventSource = null;
+    activeBotBubble = null;
     botBubble.classList.remove('streaming');
     botBubble.textContent = 'Error: ' + e.message;
     refreshSessions();
@@ -707,13 +764,125 @@ toggleSidebar.onclick = () => {
 
 document.getElementById('new-chat-btn').onclick = createNewChat;
 
-sendBtn.onclick = sendMessage;
-msgInput.onkeydown = (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) {
-    e.preventDefault();
+// ── Composer State & Menu Controls ──────────────────────────────
+const attachMenuBtn = document.getElementById('attach-menu-btn');
+const attachMenu = document.getElementById('attach-menu');
+const composerChips = document.getElementById('composer-chips');
+
+function setAttachMenuOpen(open) {
+  if (!attachMenuBtn || !attachMenu) return;
+  attachMenuBtn.classList.toggle('open', open);
+  attachMenu.classList.toggle('open', open);
+  attachMenuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  attachMenu.setAttribute('aria-hidden', open ? 'false' : 'true');
+}
+
+function setStreamingState(streaming) {
+  isStreaming = streaming;
+  sendBtn.classList.toggle('is-streaming', streaming);
+  sendBtn.title = streaming ? 'Stop generating' : 'Send message';
+  sendBtn.setAttribute('aria-label', streaming ? 'Stop generating' : 'Send message');
+  updateSendButtonState();
+}
+
+function updateSendButtonState() {
+  if (isStreaming) {
+    sendBtn.disabled = false;
+    return;
+  }
+  const hasContent = msgInput.value.trim().length > 0 || pendingAttachments.length > 0;
+  sendBtn.disabled = !hasContent;
+}
+
+function autoResizeInput() {
+  msgInput.style.height = 'auto';
+  msgInput.style.height = Math.min(msgInput.scrollHeight, 160) + 'px';
+}
+
+function setImageGenMode(enabled) {
+  imageGenMode = enabled;
+  composerChips.innerHTML = '';
+  if (enabled) {
+    const chip = document.createElement('span');
+    chip.className = 'mode-chip';
+    chip.innerHTML = '<span>🎨 Create image</span>';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'mode-chip-close';
+    closeBtn.setAttribute('aria-label', 'Exit image generation mode');
+    closeBtn.textContent = '×';
+    closeBtn.onclick = () => setImageGenMode(false);
+    chip.appendChild(closeBtn);
+    composerChips.appendChild(chip);
+    msgInput.placeholder = 'Describe the image you want to generate...';
+    msgInput.focus();
+  } else {
+    msgInput.placeholder = 'Message Doremon...';
+  }
+  updateSendButtonState();
+}
+
+function stopStreaming() {
+  if (currentEventSource) {
+    currentEventSource.close();
+    currentEventSource = null;
+  }
+  if (activeBotBubble) {
+    activeBotBubble.classList.remove('streaming');
+    renderCodeBlocks(activeBotBubble);
+    activeBotBubble = null;
+  }
+  setStreamingState(false);
+  if (currentSessionId) {
+    fetch(`/cancel?session_id=${encodeURIComponent(currentSessionId)}`, { method: 'POST' }).catch(() => {});
+  }
+  showToast('Response stopped');
+}
+
+attachMenuBtn.onclick = (e) => {
+  e.stopPropagation();
+  setAttachMenuOpen(!attachMenu.classList.contains('open'));
+};
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.attach-menu-wrap')) {
+    setAttachMenuOpen(false);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (attachMenu.classList.contains('open')) {
+      setAttachMenuOpen(false);
+    } else if (imageGenMode) {
+      setImageGenMode(false);
+    }
+  }
+});
+
+sendBtn.onclick = () => {
+  if (isStreaming) {
+    stopStreaming();
+  } else {
     sendMessage();
   }
 };
+
+msgInput.addEventListener('input', () => {
+  autoResizeInput();
+  updateSendButtonState();
+});
+
+msgInput.onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    if (!isStreaming) {
+      sendMessage();
+    }
+  }
+};
+
+updateSendButtonState();
 
 function createLoadingSpinner(text) {
   const el = document.createElement('div');
@@ -725,21 +894,71 @@ function createLoadingSpinner(text) {
   return el;
 }
 
-document.getElementById('draw-btn').onclick = async () => {
-  const prompt = msgInput.value.trim();
+function extractImagePrompt(text) {
+  if (!text) return null;
+  const cleaned = text.trim();
+  if (cleaned.length < 4) return null;
+
+  const slashMatch = cleaned.match(/^\/draw\s+(.+)$/is);
+  if (slashMatch) {
+    const p = slashMatch[1].trim().replace(/[.!]+$/, '');
+    return p.length >= 2 ? p : null;
+  }
+
+  if (/^\s*(?:how\b|why\b|what\b|when\b|where\b|explain\b|tell me\b|show me how\b|write\s+(?:code|a\s+script|a\s+function|python|js|html|css)\b|fix\b|debug\b|refactor\b)/i.test(cleaned)) {
+    return null;
+  }
+
+  if (cleaned.endsWith('?') && !/^\s*(?:can|could|would|will)\s+you\b/i.test(cleaned)) {
+    return null;
+  }
+
+  const prefix = '^\\s*(?:(?:hey|hi|ok|okay|doremon)[,\\s]+)?(?:(?:please|can you|could you|would you|will you)\\s+)?(?:(?:i\\s+(?:want|would like|need|wanna)\\s+(?:you\\s+)?to|i\'?d\\s+like\\s+(?:you\\s+)?to|let\'?s)\\s+)?';
+  const verb = '(?:create|generate|make|draw|paint|render|produce|design)';
+  const noun = '(?:image|img|picture|pic|photo|photograph|illustration|artwork|drawing|painting|portrait|wallpaper|poster|icon|logo|sketch|rendering)';
+  const codeObj = /\b(?:code|script|function|class|svg\s+code|html|canvas|css|diagram\s+code|api|bug|error|endpoint|upload)\b/i;
+
+  const genericNouns = new Set(['image', 'img', 'picture', 'pic', 'photo', 'photograph', 'artwork', 'rendering']);
+  const nonImageCtx = /\b(?:how\s+to|tutorial|guide|example\s+of|code\s+to|script\s+to|function\s+(?:to|that)|method\s+to|way\s+to)\b/i;
+  const explicitRe = new RegExp('\\b' + verb + '(?:\\s+(?:me|us))?\\s+((?:(?:a|an|some|the)\\s+)?' + noun + ')\\s+(?:of|showing|depicting|with|featuring|for|about)\\s+(.+)$', 'is');
+  let m = cleaned.match(explicitRe);
+  if (m) {
+    const before = cleaned.slice(0, m.index || 0);
+    if (nonImageCtx.test(before)) return null;
+    const nounPhrase = m[1].trim();
+    const nounWord = nounPhrase.split(/\s+/).pop().toLowerCase();
+    const subject = m[2].trim().replace(/[.!?]+$/, '');
+    if (subject.length < 2 || codeObj.test(subject)) return null;
+    return genericNouns.has(nounWord) ? subject : `${nounPhrase} of ${subject}`;
+  }
+
+  const directRe = new RegExp(prefix + '(?:draw|paint|sketch)(?:\\s+(?:me|us))?\\s+(.+)$', 'is');
+  m = cleaned.match(directRe);
+  if (m) {
+    const p = m[1].trim().replace(/[.!?]+$/, '');
+    return p.length >= 2 && !codeObj.test(p) ? p : null;
+  }
+
+  return null;
+}
+
+async function generateImage(prompt, displayText = null) {
   if (!prompt) {
     showToast('Enter a prompt for image generation');
     return;
   }
-  
-  addMessage('user', `🎨 ${prompt}`);
+
+  welcome.classList.add('hidden');
+  addMessage('user', displayText || `🎨 ${prompt}`);
   msgInput.value = '';
-  
+  autoResizeInput();
+  updateSendButtonState();
+
   const botBubble = addMessage('bot', '');
   const spinner = createLoadingSpinner('Initializing model...');
   botBubble.appendChild(spinner);
   botBubble.classList.add('streaming');
-  
+
   const statusEl = spinner.querySelector('.gen-status');
   const phases = [
     { after: 2000, text: 'Loading Stable Diffusion...' },
@@ -747,7 +966,7 @@ document.getElementById('draw-btn').onclick = async () => {
     { after: 15000, text: 'Still working... almost there!' },
   ];
   const timers = phases.map(p => setTimeout(() => { if (statusEl) statusEl.textContent = p.text; }, p.after));
-  
+
   try {
     const data = await API.draw(prompt);
     timers.forEach(clearTimeout);
@@ -770,14 +989,29 @@ document.getElementById('draw-btn').onclick = async () => {
     botBubble.classList.remove('streaming');
     botBubble.innerHTML = '<div class="msg-text">Error generating image</div>';
   }
+}
+
+document.getElementById('draw-btn').onclick = async () => {
+  setAttachMenuOpen(false);
+  const prompt = msgInput.value.trim();
+  if (prompt) {
+    await generateImage(prompt);
+  } else {
+    setImageGenMode(true);
+  }
 };
 
 document.getElementById('clear-btn').onclick = async () => {
+  setAttachMenuOpen(false);
+  setImageGenMode(false);
   await createNewChat();
   showToast('Started new chat');
 };
 
-document.getElementById('upload-btn').onclick = () => fileInput.click();
+document.getElementById('upload-btn').onclick = () => {
+  setAttachMenuOpen(false);
+  fileInput.click();
+};
 fileInput.onchange = async () => {
   if (!fileInput.files[0]) return;
   
@@ -800,6 +1034,7 @@ fileInput.onchange = async () => {
       uploadResult.textContent = r.message;
       pendingAttachments.push({ filename: r.attachment.filename, displayName: file.name, info: r.attachment });
       renderPendingAttachments();
+      updateSendButtonState();
     } else {
       uploadResult.className = 'upload-result error';
       uploadResult.textContent = r.message;
@@ -852,19 +1087,7 @@ document.getElementById('view-mem-btn').onclick = async () => {
   }
 };
 
-document.getElementById('stop-btn').onclick = () => {
-  if (currentEventSource) {
-    currentEventSource.close();
-    isStreaming = false;
-    sendBtn.disabled = false;
-    document.getElementById('stop-btn').style.display = 'none';
-    currentEventSource = null;
-    if (currentSessionId) {
-      fetch(`/cancel?session_id=${encodeURIComponent(currentSessionId)}`, { method: 'POST' }).catch(() => {});
-    }
-    showToast('Response stopped');
-  }
-};
+// Stop handling is unified inside sendBtn / stopStreaming() above
 
 // ── Approval Dialog ──────────────────────────────────────────────
 function showApprovalDialog(reqId, toolName, args) {
@@ -1186,6 +1409,28 @@ document.getElementById('add-provider-btn').onclick = () => {
 
 // ── Add Provider Modal ─────────────────────────────────────────
 
+const PROVIDER_PRESETS = {
+  groq: { name: 'groq', type: 'openai_compatible', base_url: 'https://api.groq.com/openai/v1' },
+  anthropic: { name: 'anthropic', type: 'anthropic', base_url: '' },
+  openai: { name: 'openai', type: 'openai', base_url: '' },
+  gemini: { name: 'gemini', type: 'gemini', base_url: '' },
+  openrouter: { name: 'openrouter', type: 'openai_compatible', base_url: 'https://openrouter.ai/api/v1' },
+  deepseek: { name: 'deepseek', type: 'openai_compatible', base_url: 'https://api.deepseek.com/v1' },
+  mistral: { name: 'mistral', type: 'mistral', base_url: '' },
+  cohere: { name: 'cohere', type: 'cohere', base_url: '' },
+};
+
+function applyProviderPreset(key) {
+  const p = PROVIDER_PRESETS[key];
+  if (!p) return;
+  document.getElementById('add-provider-name').value = p.name;
+  document.getElementById('add-provider-type').value = p.type;
+  document.getElementById('add-provider-base-url').value = p.base_url;
+  document.getElementById('add-provider-error').textContent = '';
+  toggleProviderFields();
+  document.getElementById('add-provider-api-key').focus();
+}
+
 function toggleProviderFields() {
   const type = document.getElementById('add-provider-type').value;
   const baseUrlSection = document.getElementById('add-provider-base-url-section');
@@ -1227,7 +1472,11 @@ document.getElementById('add-provider-submit').onclick = async () => {
     btn.disabled = true;
     const data = await API.addProvider({ name, type, api_key: apiKey, base_url: baseUrl || undefined });
     const count = (data.detected_models || []).length;
-    showToast(`Provider "${name}" added! ${count} model(s) auto-detected.`);
+    if (data.warning) {
+      showToast(`Provider "${name}" saved, but model detection failed: ${data.warning}`);
+    } else {
+      showToast(`Provider "${name}" added! ${count} model(s) auto-detected.`);
+    }
     closeAddProviderModal();
   } catch(e) {
     errEl.textContent = e.message;
@@ -1316,7 +1565,10 @@ function updateEditParams() {
   paramsDiv.innerHTML = html;
 }
 
-document.getElementById('img-btn').onclick = openImageEditor;
+document.getElementById('img-btn').onclick = () => {
+  setAttachMenuOpen(false);
+  openImageEditor();
+};
 
 document.getElementById('img-file-input').onchange = async (e) => {
   const file = e.target.files[0];

@@ -1,4 +1,5 @@
 import re
+import time
 from abc import ABC, abstractmethod
 from typing import Generator
 
@@ -52,6 +53,7 @@ def classify_error(exc: Exception, provider_name: str = "") -> ProviderError:
     raw = str(exc)
     safe = sanitize_error(raw)
     low = raw.lower()
+    code = UNKNOWN
 
     if any(t in low for t in ("401", "unauthorized", "403", "forbidden", "api key", "auth")):
         code = AUTH_ERROR
@@ -74,6 +76,10 @@ def classify_error(exc: Exception, provider_name: str = "") -> ProviderError:
 class LLMProvider(ABC):
     """Abstract Base Class for all LLM Providers (Local or Cloud)."""
 
+    supports_vision: bool = False
+    supports_native_pdf: bool = False
+    supports_native_tools: bool = False
+
     def __init__(self, model_id: str, api_key: str = None, base_url: str = None):
         self.model_id = model_id
         self.api_key = api_key
@@ -84,14 +90,39 @@ class LLMProvider(ABC):
         """Actual chat implementation — subclasses override this."""
         pass
 
-    def chat_stream(self, messages: list, stream: bool = True) -> Generator[str, None, None]:
-        """Wrapper with error classification and retry."""
-        try:
-            yield from self._do_chat_stream(messages, stream)
-        except ProviderError:
-            raise
-        except Exception as e:
-            raise classify_error(e, self.__class__.__name__) from e
+    def chat_stream(
+        self,
+        messages: list,
+        stream: bool = True,
+        max_retries: int = 2,
+        media: list[dict] | None = None,
+        tools: list[dict] | None = None,
+    ) -> Generator[str, None, None]:
+        """Wrapper with error classification and transient retry (before first token)."""
+        for attempt in range(max_retries + 1):
+            emitted = False
+            try:
+                kwargs = {}
+                if media:
+                    kwargs["media"] = media
+                if tools and self.supports_native_tools:
+                    kwargs["tools"] = tools
+                gen = self._do_chat_stream(messages, stream, **kwargs)
+                for chunk in gen:
+                    emitted = True
+                    yield chunk
+                return
+            except ProviderError as e:
+                if not emitted and e.is_transient and attempt < max_retries:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                raise
+            except Exception as e:
+                err = classify_error(e, self.__class__.__name__)
+                if not emitted and err.is_transient and attempt < max_retries:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                raise err from e
 
     @abstractmethod
     def is_available(self) -> bool:
