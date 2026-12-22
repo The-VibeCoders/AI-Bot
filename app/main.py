@@ -17,7 +17,12 @@ from app.core.providers import key_store
 from app.core.providers.base import sanitize_error
 from app.core.security import get_current_user_id, is_valid_session_id, resolve_within, safe_filename
 from app.core.tenancy import RateLimiter, TenancyStore, origin_allowed
-from app.services.image_editing import image_editor
+_SUPPORTED_IMAGE_FORMATS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
+
+
+def _get_image_editor():
+    from app.services.image_editing import image_editor
+    return image_editor
 from app.services import pdf_preview
 import httpx
 import re
@@ -72,7 +77,7 @@ def index():
     )
 
 
-@app.get("/portal")
+@app.get("/portal", dependencies=[Depends(require_module("website_bot"))])
 def portal():
     return FileResponse(
         os.path.join(BASE_DIR, "static", "portal.html"),
@@ -316,7 +321,7 @@ UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
 def _validate_image_filepath(filepath: str) -> str:
     """Allow image operations only on image files inside temp, uploads, or images library."""
     ext = os.path.splitext(filepath)[1].lower()
-    if ext not in image_editor.SUPPORTED_FORMATS:
+    if ext not in _SUPPORTED_IMAGE_FORMATS:
         raise HTTPException(status_code=400, detail="Unsupported image format")
     for allowed_dir in (tempfile.gettempdir(), UPLOADS_DIR, IMAGES_DIR):
         try:
@@ -423,8 +428,8 @@ class AIEditRequest(BaseModel):
 @app.post("/image/upload", dependencies=[Depends(require_module("images"))])
 async def upload_image(file: UploadFile = File(...), user_id: str = Depends(get_current_user_id)):
     ext = os.path.splitext(file.filename)[1].lower()
-    if ext not in image_editor.SUPPORTED_FORMATS:
-        return {"success": False, "message": f"Unsupported format. Supported: {', '.join(image_editor.SUPPORTED_FORMATS)}"}
+    if ext not in _SUPPORTED_IMAGE_FORMATS:
+        return {"success": False, "message": f"Unsupported format. Supported: {', '.join(sorted(_SUPPORTED_IMAGE_FORMATS))}"}
 
     tmp_path = os.path.join(tempfile.gettempdir(), f"upload_{uuid.uuid4().hex[:8]}{ext}")
     with open(tmp_path, "wb") as fh:
@@ -454,20 +459,21 @@ def edit_image(req: ImageEditRequest, user_id: str = Depends(get_current_user_id
         except Exception:
             border_color_tuple = (0, 0, 0)
 
+    editor = _get_image_editor()
     actions = {
-        "resize": lambda: image_editor.resize(safe_path, req.width or 800, req.height or 600),
-        "crop": lambda: image_editor.crop(safe_path, req.x or 0, req.y or 0, req.width or 100, req.height or 100),
-        "rotate": lambda: image_editor.rotate(safe_path, req.degrees or 90),
-        "flip_horizontal": lambda: image_editor.flip_horizontal(safe_path),
-        "flip_vertical": lambda: image_editor.flip_vertical(safe_path),
-        "blur": lambda: image_editor.blur(safe_path, req.radius or 2),
-        "sharpen": lambda: image_editor.sharpen(safe_path, req.factor or 1.5),
-        "brightness": lambda: image_editor.adjust_brightness(safe_path, req.factor or 1.2),
-        "contrast": lambda: image_editor.adjust_contrast(safe_path, req.factor or 1.2),
-        "grayscale": lambda: image_editor.grayscale(safe_path),
-        "text": lambda: image_editor.add_text(safe_path, req.text or "", req.x or 10, req.y or 10,
-                                              req.font_size or 24, color_tuple or (255, 255, 255)),
-        "border": lambda: image_editor.add_border(safe_path, req.border_width or 5, border_color_tuple or (0, 0, 0)),
+        "resize": lambda: editor.resize(safe_path, req.width or 800, req.height or 600),
+        "crop": lambda: editor.crop(safe_path, req.x or 0, req.y or 0, req.width or 100, req.height or 100),
+        "rotate": lambda: editor.rotate(safe_path, req.degrees or 90),
+        "flip_horizontal": lambda: editor.flip_horizontal(safe_path),
+        "flip_vertical": lambda: editor.flip_vertical(safe_path),
+        "blur": lambda: editor.blur(safe_path, req.radius or 2),
+        "sharpen": lambda: editor.sharpen(safe_path, req.factor or 1.5),
+        "brightness": lambda: editor.adjust_brightness(safe_path, req.factor or 1.2),
+        "contrast": lambda: editor.adjust_contrast(safe_path, req.factor or 1.2),
+        "grayscale": lambda: editor.grayscale(safe_path),
+        "text": lambda: editor.add_text(safe_path, req.text or "", req.x or 10, req.y or 10,
+                                        req.font_size or 24, color_tuple or (255, 255, 255)),
+        "border": lambda: editor.add_border(safe_path, req.border_width or 5, border_color_tuple or (0, 0, 0)),
     }
 
     if req.action not in actions:
@@ -499,7 +505,7 @@ def list_images():
     if os.path.isdir(IMAGES_DIR):
         for fname in os.listdir(IMAGES_DIR):
             ext = os.path.splitext(fname)[1].lower()
-            if ext not in image_editor.SUPPORTED_FORMATS:
+            if ext not in _SUPPORTED_IMAGE_FORMATS:
                 continue
             fp = os.path.join(IMAGES_DIR, fname)
             if os.path.isfile(fp):
@@ -520,7 +526,7 @@ def get_image(filename: str):
         clean = safe_filename(filename)
         if clean != filename:
             raise ValueError("Invalid filename")
-        if os.path.splitext(clean)[1].lower() not in image_editor.SUPPORTED_FORMATS:
+        if os.path.splitext(clean)[1].lower() not in _SUPPORTED_IMAGE_FORMATS:
             raise ValueError("Unsupported image format")
         filepath = resolve_within(IMAGES_DIR, os.path.join(IMAGES_DIR, clean))
     except ValueError:
@@ -1191,7 +1197,7 @@ def _execute_crawl_job(job_id: str, tenant_id: str, bot_id: str, req: CrawlReque
         tenancy.update_crawl_job(job_id, status="failed", error=sanitize_error(str(e)))
 
 
-@app.post("/v1/bots/{bot_id}/crawl")
+@app.post("/v1/bots/{bot_id}/crawl", dependencies=[Depends(require_module("website_bot"))])
 def start_bot_crawl(bot_id: str, req: CrawlRequest, request: Request):
     ctx = _resolve_admin_context(request)
     target = ctx["tenant_id"] if ctx else req.tenant_id

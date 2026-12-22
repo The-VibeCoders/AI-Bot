@@ -6,7 +6,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from app.core.config import BASE_DIR
 
 KEYS_FILE = os.path.join(BASE_DIR, "provider_keys.json")
-KEY_FILE = os.path.join(BASE_DIR, ".secret_key")
+KEY_FILE = os.getenv("DOREMON_SECRET_KEY_PATH") or os.path.join(BASE_DIR, ".secret_key")
 _LOCK = threading.RLock()
 
 DEFAULT_PROVIDERS = {

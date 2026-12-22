@@ -373,6 +373,119 @@
     }
   };
 
+  let lastWidgetKey = "";
+  let activePlatform = "html";
+
+  function formatSnippet(plat) {
+    const base = window.location.origin;
+    const src = `${base}/static/widget.js`;
+    const key = lastWidgetKey;
+    if (plat === "nextjs") {
+      return `import Script from "next/script";\n\n<Script src="${src}" data-key="${key}" strategy="afterInteractive" />`;
+    }
+    if (plat === "gtm") {
+      return `<script>\n  (function () {\n    var s = document.createElement("script");\n    s.src = "${src}";\n    s.setAttribute("data-key", "${key}");\n    s.async = true;\n    document.body.appendChild(s);\n  })();\n</script>`;
+    }
+    if (plat === "wordpress") {
+      return `Upload integrations/wordpress/doremon-chat.php, activate, then enter:\nServer URL: ${base}\nWidget Key: ${key}`;
+    }
+    if (plat === "shopify") {
+      return `<!-- Online Store -> Themes -> Edit code -> theme.liquid (before </body>) -->\n<script src="${src}" data-key="${key}" defer></script>`;
+    }
+    return `<script src="${src}" data-key="${key}" defer></script>`;
+  }
+
+  function showEmbedSnippet(key) {
+    lastWidgetKey = key;
+    document.getElementById("p-embed-code").textContent = formatSnippet(activePlatform);
+    document.getElementById("p-embed-box").style.display = "block";
+  }
+
+  document.querySelectorAll("#p-embed-box [data-plat]").forEach((btn) => {
+    btn.onclick = () => {
+      activePlatform = btn.getAttribute("data-plat") || "html";
+      document.querySelectorAll("#p-embed-box [data-plat]").forEach((b) => b.classList.toggle("active", b === btn));
+      if (lastWidgetKey) showEmbedSnippet(lastWidgetKey);
+    };
+  });
+
+  document.getElementById("p-ql-btn").onclick = async () => {
+    const rawUrl = document.getElementById("p-ql-url").value.trim();
+    const byokKey = document.getElementById("p-ql-byok").value.trim();
+    const statusEl = document.getElementById("p-ql-status");
+    if (!rawUrl) return showToast("Enter your website URL");
+    let origin = "*";
+    let siteName = "Website Bot";
+    try {
+      const parsed = new URL(rawUrl);
+      origin = parsed.origin;
+      siteName = parsed.hostname;
+    } catch (_) {
+      return showToast("Enter a valid https:// URL");
+    }
+    try {
+      statusEl.textContent = "1/4 Setting up workspace…";
+      if (!tenantId) {
+        const tRes = await api("/v1/tenants", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: siteName, allowed_origins: [origin], allowed_modules: ["chat", "rag", "website_bot"] }),
+        });
+        tenantId = tRes.tenant.id;
+      }
+      if (byokKey) {
+        await api(`/v1/tenants/${encodeURIComponent(tenantId)}/providers`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            provider_name: "groq",
+            provider_type: "openai_compatible",
+            base_url: "https://api.groq.com/openai/v1",
+            api_key: byokKey,
+          }),
+        });
+      }
+      statusEl.textContent = "2/4 Creating controlled bot…";
+      const bRes = await api("/v1/bots", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tenant_id: tenantId,
+          name: siteName,
+          model: byokKey ? "groq:llama-3.3-70b-versatile" : "auto",
+          strict_rag: true,
+          fallback_message: `I don't see that on ${siteName} yet.`,
+          max_reply_sentences: 3,
+        }),
+      });
+      botId = bRes.bot.id;
+
+      statusEl.textContent = "3/4 Crawling site pages…";
+      await api(`/v1/bots/${encodeURIComponent(botId)}/crawl`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tenant_id: tenantId, start_url: rawUrl, max_pages: 20, sync: true }),
+      });
+
+      statusEl.textContent = "4/4 Generating widget key…";
+      const kRes = await api(`/v1/tenants/${encodeURIComponent(tenantId)}/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key_type: "widget", name: "quick-launch", bot_id: botId }),
+      });
+
+      statusEl.textContent = "Ready — copy your snippet below!";
+      document.getElementById("p-ql-byok").value = "";
+      await loadAll();
+      setStep(3);
+      showEmbedSnippet(kRes.key.api_key);
+      showToast("Website bot launched!");
+    } catch (err) {
+      statusEl.textContent = `Error: ${err.message}`;
+      showToast(err.message);
+    }
+  };
+
   document.getElementById("p-gen-key-btn").onclick = async () => {
     if (!tenantId || !botId) return showToast("Create a bot first");
     try {
@@ -381,9 +494,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key_type: "widget", name: "portal widget", bot_id: botId }),
       });
-      document.getElementById("p-embed-code").textContent =
-        `<script src="${window.location.origin}/static/widget.js" data-key="${key.api_key}"></script>`;
-      document.getElementById("p-embed-box").style.display = "block";
+      showEmbedSnippet(key.api_key);
       showToast("Widget key generated");
       loadKeys();
     } catch (e) {

@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "doremon-ai"
 version = "3.0.0"
@@ -23,12 +27,27 @@ dependencies = [
     "ddgs",
 ]
 
+[project.scripts]
+doremon = "app.cli_entry:main"
+
 [project.optional-dependencies]
 rag = [
     "chromadb",
     "pypdf",
     "pymupdf",
     "numpy",
+]
+web = [
+    "ddgs",
+    "beautifulsoup4",
+    "requests",
+]
+crawler = [
+    "beautifulsoup4",
+    "requests",
+]
+pdf_gen = [
+    "pymupdf",
 ]
 images = [
     "torch",
@@ -43,8 +62,11 @@ dev = [
     "ruff",
 ]
 all = [
-    "doremon-ai[rag,images]",
+    "doremon-ai[rag,web,crawler,pdf_gen,images]",
 ]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
 
 [tool.ruff]
 line-length = 120

@@ -43,6 +43,19 @@
     </div>
   </div>
 
+  <!-- 1-Click Quick Launch -->
+  <div id="p-quick-launch" class="portal-panel" style="margin-bottom:16px;border-color:var(--accent-border);">
+    <div class="inline-row" style="justify-content:space-between;margin-bottom:8px;">
+      <span class="field-label" style="margin:0;color:var(--accent);">1-Click Quick Launch</span>
+      <span id="p-ql-status" class="model-size">Create bot + crawl + key automatically</span>
+    </div>
+    <div class="grid-2 field-group">
+      <input type="url" class="input" id="p-ql-url" placeholder="https://yourwebsite.com"/>
+      <input type="password" class="input" id="p-ql-byok" placeholder="Optional Groq API key (BYOK)"/>
+    </div>
+    <button type="button" class="btn primary sm" id="p-ql-btn">Launch My Website Bot</button>
+  </div>
+
   <div class="portal-steps">
     <button type="button" class="step-card active" id="p-step-btn-1">
       <div class="step-num">Step 1</div>
@@ -173,8 +186,15 @@
     </div>
 
     <div id="p-embed-box" class="embed-box" style="display:none;">
+      <div class="tab-bar" style="margin-bottom:8px;">
+        <button type="button" class="tab-btn active" data-plat="html">HTML</button>
+        <button type="button" class="tab-btn" data-plat="nextjs">Next.js</button>
+        <button type="button" class="tab-btn" data-plat="wordpress">WordPress</button>
+        <button type="button" class="tab-btn" data-plat="shopify">Shopify</button>
+        <button type="button" class="tab-btn" data-plat="gtm">GTM</button>
+      </div>
       <div class="inline-row" style="justify-content:space-between;margin-bottom:6px;">
-        <span class="field-label" style="margin:0;">Paste before &lt;/body&gt; on your website (key shown once)</span>
+        <span id="p-embed-hint" class="field-label" style="margin:0;">Paste before &lt;/body&gt; on your website (key shown once)</span>
         <button type="button" class="btn sm" id="p-copy-embed-btn">Copy</button>
       </div>
       <pre id="p-embed-code" class="approval-pre" style="margin:0;"></pre>
@@ -185,6 +205,6 @@
   </section>
 </div>
 <div id="toast"></div>
-<script src="/static/portal.js?v=1"></script>
+<script src="/static/portal.js?v=2"></script>
 </body>
 </html>

@@ -113,7 +113,13 @@ AI-Bot/
 │   ├── portal.html                       # Standalone 3-step website bot customer portal
 │   ├── portal.js                         # Portal crawl, guardrails, BYOK, and embed logic
 │   └── widget.js                         # Self-contained Shadow DOM embeddable chat widget
-├── tests/                                # 20 unit test suites (121 tests)
+├── tests/                                # 22 unit test suites (131 tests)
+├── integrations/wordpress/               # Ready-to-zip WordPress auto-embed plugin
+├── install.sh                            # One-line Linux/macOS modular installer
+├── install.ps1                           # One-line Windows PowerShell modular installer
+├── install-server.sh                     # One-line Linux server installer (Docker + Caddy SSL)
+├── docker-compose.prod.yml               # Production compose stack with optional Caddy SSL profile
+├── render.yaml                           # Render Docker blueprint
 ├── .env.example                          # Production environment template
 ├── .github/workflows/ci.yml              # GitHub Actions CI (tests + chat-only boot check)
 ├── Dockerfile                            # CPU image (python:3.13-slim)
@@ -130,7 +136,43 @@ AI-Bot/
 
 *(Runtime-generated and gitignored: `data/`, `sessions/`, `projects/`, `chroma_db/`, `uploads/`, `images/`, `pdfs/`, `static/thumbnails/`, `provider_keys.json`, `.secret_key`, `.venv/`.)*
 
-## Setup & Installation
+## Quick Install (One-Line Installer)
+
+**Linux / macOS:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/The-VibeCoders/AI-Bot/main/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/The-VibeCoders/AI-Bot/main/install.ps1 | iex
+```
+
+**Linux Server (Docker + Automatic HTTPS via Caddy + Nightly Backups):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/The-VibeCoders/AI-Bot/main/install-server.sh | sudo bash -s -- --domain bot.yourdomain.com --preset website-bot
+```
+*(Omit `--domain` for local/IP-only mode on `127.0.0.1:8000`; pass `--preset full` on an NVIDIA GPU server to use `Dockerfile.gpu`. Server state including `.secret_key` persists inside `./data`.)*
+
+The interactive installer detects your OS, Python, `uv`, GPU/VRAM, disk space, and Ollama status, then lets you pick **only the features you want** (or pass a preset: `--preset minimal | website-bot | developer | full`):
+
+```bash
+doremon setup --preset website-bot   # Choose modules & write .env
+doremon doctor                       # Check health, GPU, DB & installed extras
+doremon modules list                 # Inspect enabled vs. installed modules
+doremon modules enable pdf_gen --install-deps
+doremon start --open                 # Launch web UI (+ /portal if enabled)
+doremon update                       # Backup data, git pull, sync extras, doctor
+doremon chat                         # Launch terminal CLI client
+doremon server init --domain bot.yourdomain.com --preset website-bot
+doremon server bootstrap-admin       # Create initial admin tenant & sk_live_ key
+doremon server status                # Check local /ready health probe
+doremon server quick-bot --url https://mysite.com --inject ./site
+doremon widget inject ./my-site --server https://bot.yourdomain.com --key pk_live_...
+doremon widget snippet --server https://bot.yourdomain.com --key pk_live_... --platform nextjs
+```
+
+## Setup & Installation (Manual)
 
 **Python 3.11–3.14** is recommended (Python 3.13 works best for `chromadb` / `onnxruntime` / `torch` prebuilt wheels).
 
@@ -214,7 +256,7 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Currently **121 unit tests** covering security/path guards, provider adapters & native tool calling, raw rate-limit header capture, token-aware `ModelRouter` & auto-failover, multi-tenancy/BYOK encrypted keys/same-domain website crawler/SHA-256 dedup/guardrails/page-aware citations/bot doc upload & deletion/BM25 `strict_rag`/widget CORS/SSE streaming/pre-token failover, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, full-history preservation, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
+Currently **131 unit tests** covering security/path guards, modular installer/`doremon` CLI/hardware probe/doctor/widget auto-injector/`quick-bot`, provider adapters & native tool calling, raw rate-limit header capture, token-aware `ModelRouter` & auto-failover, multi-tenancy/BYOK encrypted keys/same-domain website crawler/SHA-256 dedup/guardrails/page-aware citations/bot doc upload & deletion/BM25 `strict_rag`/widget CORS/SSE streaming/pre-token failover, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, full-history preservation, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
 
 ## License
 
