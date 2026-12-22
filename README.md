@@ -1,146 +1,194 @@
-# Doremon Local AI Agent
+# Doremon Local AI Engine
 
-Doremon is a local-first AI assistant with a FastAPI backend and a vanilla-JS web UI. It supports chat with long-term vector memory, web search, PDF ingestion, image generation/editing, and an autonomous **Coding Agent** mode that can read/write files, run shell commands, and manage git — all through a pluggable multi-provider LLM layer (Ollama, OpenAI, Anthropic, Gemini, Mistral, Cohere, or any OpenAI-compatible endpoint).
+Doremon is a modular, local-first AI engine with a FastAPI backend, a vanilla-JS web UI, and a terminal CLI. It supports **7 LLM providers with native tool calling**, a **resilient 4-tier PDF reading & generation pipeline**, **hybrid BM25 + vector retrieval**, **SQLite persistence with rolling summaries and Fact Memory**, **VRAM-aware Stable Diffusion image generation/editing**, SSRF-hardened web research, an autonomous **self-verifying Coding Agent**, and **feature-flag packaging (`DOREMON_ENABLED_MODULES`)** so capabilities can be enabled or deployed independently.
 
-> This is a single-local-user app — there is no login/registration system. All requests operate as one local account (`local_user`).
+> Single local user (`local_user`) out of the box, binding safely to `127.0.0.1:8000` with restricted CORS and symlink-safe path guards.
 
-## 🌟 Key Features
+## Key Features
 
-- **Multi-Provider LLM Support:** Chat with local models via [Ollama](https://ollama.ai/) (default) or plug in cloud providers — OpenAI, Anthropic, Google Gemini, Mistral, Cohere, or any OpenAI-compatible API. Provider API keys are added at runtime through the UI/API and stored encrypted on disk.
-- **Personalities:**
-  - **Standard** — general-purpose chat assistant with web search, memory, and PDF analysis.
-  - **Coding Agent** — an autonomous engineering assistant that can list directories, read/write/patch files, run shell commands (with user approval), and use git (`status`, `commit`, `undo`, `redo`) inside a configurable working directory.
-- **Advanced Memory System:** Vector-based long-term memory (LTM) via ChromaDB, plus a sliding-window short-term memory (STM) per chat session.
-- **Live Web Search:** Auto-triggered DuckDuckGo search with page scraping (via BeautifulSoup) when a query needs live information.
-- **Image Generation & Editing:** Local Stable Diffusion pipeline (`realistic-vision-v51`) for text-to-image and AI-assisted image-to-image editing, plus a traditional Pillow-based editor (resize, crop, rotate, flip, blur, sharpen, brightness/contrast, text overlay, borders).
-- **PDF & File Ingestion:** Upload PDFs, code, or text files; content is parsed/vectorized into long-term memory for later recall.
-- **Project & Session Management:** Multiple chat sessions (create/switch/delete), a recent-projects list, and per-session file attachments.
-- **Streaming Chat UI:** FastAPI backend streams tokens over Server-Sent Events (SSE) to a dark-themed, framework-free web frontend, with a stop/cancel button for in-flight responses.
+- **Pluggable Multi-Provider LLMs (Native Tool Calling on All 7):**
+  - **Local:** Ollama (`llama3.2`, `qwen2.5:3b`, `qwen2.5-coder:3b`, etc.)
+  - **Cloud:** OpenAI, Anthropic (Claude), Google Gemini (`v1beta`), Mistral, Cohere, and any OpenAI-compatible API (Groq, OpenRouter, DeepSeek, Together, etc.) with 1-click UI presets.
+  - Transient-error retries (`503`/`429`/timeout/network) with backoff, encrypted key storage (`0o600` atomic Fernet writes), duplicate tool-call circuit breaking, JSON repair, and schema validation.
+- **Modular Feature Flags & Lazy Loading:**
+  - Control active packages via `DOREMON_ENABLED_MODULES` (`chat`, `rag`, `web`, `images`, `pdf_gen`, `coding_agent`; `chat` is always enabled).
+  - Running with `DOREMON_ENABLED_MODULES=chat` **never imports `torch`, `diffusers`, or `chromadb`**.
+  - Disabled module endpoints return `403`.
+- **Resilient 4-Tier PDF & File Reading:**
+  - `pymupdf` primary extraction with `pypdf` fallback, SHA-256 deduplication, and cached sidecar text (`uploads/<file>.txt`).
+  - Works even without Ollama embeddings via pure-Python **BM25 + RRF hybrid search**.
+  - Automatically detects scanned/image-only PDFs and routes them to native PDF / vision providers (`Gemini`, `Claude`, `OpenAI`), or shows a clear notice suggesting a configured vision model when the active model is text-only.
+  - Direct reading for text/code uploads (`.py`, `.js`, `.ts`, `.json`, `.md`, etc.) and multimodal forwarding for uploaded chat images.
+- **PDF Generation Tool:**
+  - Convert Markdown/text into styled, paginated A4 PDFs with headings, lists, tables, code blocks, and `Page X of Y` footers via `pymupdf.Story`, saved to **`pdfs/`** with inline download cards in chat.
+- **Image Generation & Editing (`images/`):**
+  - Local Stable Diffusion (`realistic-vision-v51`) with **VRAM-aware resolution caps** (`512` on `< 4.5 GB` VRAM, `768` on `4.5–8 GB`, `1024` on `>= 8 GB`), automatic `enable_model_cpu_offload()` on `< 6 GB` GPUs, and shared pipeline reuse between text-to-image and img2img.
+  - Supports **natural-language prompts** directly in chat (e.g., *"i want to create an image of a persian cat"*), plus a Pillow-based classic editor (crop, resize, rotate, flip, blur, sharpen, brightness/contrast, grayscale, text, borders).
+- **Self-Verifying Coding Agent:**
+  - Automatic **Project Map** injection (stack, entrypoints, tests, clean file tree).
+  - Tools: `list_directory`, `find_files`, `grep_search`, line-range `read_file`, `write_file`, `patch_file`, `undo_file_edit`, `execute_shell` (runs in `cwd=work_dir` with approval), `git_status`, `git_diff`, `git_commit`, `git_undo` (requires approval), `git_redo`.
+  - Automatic syntax checking (`.py`, `.json`, `.yaml`), fuzzy mismatch hints on `patch_file`, per-file snapshot rollback, and strict symlink-safe `work_dir` jailing.
+- **Standard Mode Tools & SSRF-Hardened Web Search:**
+  - Tools: `web_search`, `fetch_url`, `generate_image`, `generate_pdf`.
+  - DNS-checked public-IP-only URL fetching on every redirect hop with a `512 KB` byte cap, plus smart `should_auto_search()` routing so greetings and coding prompts don't trigger unnecessary web searches.
+- **SQLite Persistence, Rolling Summaries & Fact Memory:**
+  - Thread-safe local SQLite store (`data/doremon.db`, WAL mode, foreign keys + cascade deletes) for sessions, messages, attachments, recent projects, and pinned user facts — with one-time non-destructive migration from legacy JSON files.
+  - Trimmed turns fold into a rolling session summary instead of being lost, and explicit cues (*"remember that..."*, *"always use..."*) promote to Fact Memory.
+- **Modern GPT-Style Web Composer:**
+  - Single morphing **Send / Stop** button, left-side **`+` menu** (Upload file, Generate image, Edit image, New chat), image-generation mode chip, auto-resizing textarea, `tool_status` toasts, and raw `tool_call` blocks hidden from the chat bubble.
 
-## 🛠️ Tech Stack
+## Tech Stack
 
-- **Backend:** FastAPI, Uvicorn, Python
-- **LLM Providers:** Ollama, OpenAI, Anthropic, Google Gemini, Mistral, Cohere (via their respective SDKs), plus generic OpenAI-compatible endpoints
-- **Vector Memory:** ChromaDB (persistent, cosine similarity)
-- **Image Generation/Editing:** PyTorch, Diffusers, Transformers, Accelerate, Pillow
-- **Web Scraping:** DuckDuckGo Search (`ddgs`), BeautifulSoup4, Requests, httpx
-- **PDF Handling:** pypdf
-- **Secrets Storage:** Provider API keys encrypted at rest (Fernet) in `provider_keys.json`
+- **Backend:** FastAPI, Uvicorn, Pydantic v2, `pydantic-settings`, SQLite (stdlib), structured logging
+- **LLM Providers:** Ollama, OpenAI, Anthropic, Google Gemini, Mistral, Cohere, OpenAI-compatible SDKs
+- **RAG & Documents:** ChromaDB, pure-Python BM25 + RRF, PyMuPDF (`pymupdf`), `pypdf`
+- **Image Studio:** PyTorch (CUDA), Diffusers, Transformers, Accelerate, Pillow
+- **Web Research:** DuckDuckGo Search (`ddgs`), BeautifulSoup4, Requests, httpx
+- **Security:** Fernet encrypted key store (`cryptography`), path-traversal/symlink guards, SSRF checks, XSS escaping
 - **Frontend:** HTML5, CSS3, vanilla JavaScript (`static/App.js`), SSE via `EventSource`
 
-## 📁 Project Structure
+## Project Structure
 
-```
-project/
+```text
+AI-Bot/
 ├── app/
-│   ├── main.py                     # FastAPI app, all HTTP/SSE routes
+│   ├── main.py                           # FastAPI app, REST/SSE routes, /health, module guards
 │   ├── core/
-│   │   ├── agent.py                # Chat orchestration, sessions, tool-call loop, git ops
-│   │   ├── config.py                # Paths, model defaults, tunables
-│   │   ├── database.py              # ChromaDB vector memory (remember/recall)
-│   │   ├── security.py              # Local-user resolver (no auth — single user)
+│   │   ├── agent.py                      # Orchestrator, lazy loaders, tool loop, circuit breaker
+│   │   ├── config.py                     # pydantic-settings config (DOREMON_* / .env)
+│   │   ├── database.py                   # ChromaDB vector store + SHA-256 deduplication
+│   │   ├── logging_config.py             # Text / JSON structured logging
+│   │   ├── memory_manager.py             # Rolling summaries, fact cues, noise filtering
+│   │   ├── modules.py                    # Feature flags & FastAPI require_module() guard
+│   │   ├── project_map.py                # Automatic workspace map builder
+│   │   ├── security.py                   # Path jail, safe filenames, session ID validation
+│   │   ├── storage.py                    # SQLite persistence + one-time JSON migration
+│   │   ├── understanding.py              # TurnPlan router, budgets, JSON repair, schema validation
 │   │   └── providers/
-│   │       ├── manager.py           # Resolves model id -> provider instance
-│   │       ├── key_store.py         # Encrypted storage for provider API keys
-│   │       ├── base.py               # LLMProvider interface + error codes
+│   │       ├── base.py                   # LLMProvider ABC, retries, error classification
+│   │       ├── manager.py                # Model ID -> provider resolution
+│   │       ├── key_store.py              # Atomic 0o600 Fernet-encrypted API key store
 │   │       ├── ollama_provider.py
 │   │       ├── openai_provider.py
+│   │       ├── openai_compatible_provider.py
 │   │       ├── anthropic_provider.py
 │   │       ├── gemini_provider.py
 │   │       ├── mistral_provider.py
-│   │       ├── cohere_provider.py
-│   │       └── openai_compatible_provider.py
+│   │       └── cohere_provider.py
 │   ├── personalities/
-│   │   ├── registry.py               # Personality discovery/lookup
-│   │   ├── base.py                    # BasePersonality interface
-│   │   ├── standard.py                 # Standard chatbot personality
-│   │   └── coding_agent.py             # Coding Agent personality + file/shell/git tools
+│   │   ├── base.py                       # BasePersonality interface
+│   │   ├── registry.py                   # Personality registry
+│   │   ├── standard.py                   # Standard mode + web/url/image/pdf tools
+│   │   └── coding_agent.py               # Self-verifying coding agent tools
 │   ├── services/
-│   │   ├── image_service.py            # Stable Diffusion text-to-image / img2img
-│   │   ├── image_editing.py            # Pillow-based image editing
-│   │   ├── pdf_service.py              # PDF text extraction + vector ingestion
-│   │   ├── pdf_preview.py              # PDF info + thumbnail generation
-│   │   └── scraper_service.py          # Web search + scraping
+│   │   ├── hybrid_search.py              # BM25, RRF fusion, SHA-256 hashing
+│   │   ├── image_service.py              # VRAM-aware Stable Diffusion txt2img / img2img
+│   │   ├── image_editing.py              # Pillow CPU image editor
+│   │   ├── pdf_gen_service.py            # Markdown -> styled multi-page PDF generator
+│   │   ├── pdf_preview.py                # PDF metadata & thumbnails (pymupdf)
+│   │   ├── pdf_service.py                # Smart extraction, sidecar cache, page rendering
+│   │   └── scraper_service.py            # SSRF-safe web search & scraping
 │   └── utils/
-│       └── compat.py                   # Embedding helper + streaming chunk parsing
+│       ├── compat.py                     # embed_or_none() & stream chunk helper
+│       ├── image_intent.py               # Natural-language image prompt detector
+│       └── search_intent.py              # Smart auto web-search detector
 ├── static/
-│   ├── index.html                      # SPA frontend
-│   ├── styles.css                      # Dark theme UI
-│   └── App.js                          # Frontend chat/session/image-editor logic
-├── cli.py                              # Terminal chat client (no web UI required)
-├── .gitignore                          # Ignores venv, caches, secrets, runtime files
-└── requirements.txt                    # Python dependencies
+│   ├── index.html                        # SPA frontend
+│   ├── styles.css                        # Dark theme UI
+│   └── App.js                            # Composer, streaming, modals, tool/PDF/image cards
+├── tests/                                # 17 unit test suites (93 tests)
+├── cli.py                                # Terminal chat client with interactive approvals
+├── pyproject.toml                        # Optional extras: rag, images, dev, all
+├── requirements.txt                      # Full Python dependency list
+├── .gitignore
+├── LICENSE
+└── README.md
 ```
 
-*(Runtime-generated, not part of the repo: `sessions/`, `projects/`, `chroma_db/`, `uploads/`, `images/`, `pdfs/`, `static/thumbnails/`, `provider_keys.json`, `.secret_key`.)*
+*(Runtime-generated and gitignored: `data/`, `sessions/`, `projects/`, `chroma_db/`, `uploads/`, `images/`, `pdfs/`, `static/thumbnails/`, `provider_keys.json`, `.secret_key`, `.venv/`.)*
 
-## 🚀 Installation & Setup
+## Setup & Installation
 
-**1. Install Prerequisites**
-Python 3.10+ is required. A CUDA-capable GPU is recommended (but not required — there's a CPU fallback) for image generation. If you want to use local models, install and run [Ollama](https://ollama.ai/).
-
-**2. Install Dependencies**
+**Python 3.11–3.14** is recommended (Python 3.13 works best for `chromadb` / `onnxruntime` / `torch` prebuilt wheels).
 
 ```bash
-pip install -r requirements.txt
+# Create virtual environment with uv (recommended)
+uv venv --python 3.13 .venv
+uv pip install -r requirements.txt
 ```
 
-**3. Pull a Local LLM (optional, if using Ollama)**
+*(Or use optional extras from `pyproject.toml`: e.g. `uv pip install -e ".[rag]"` for a lightweight CPU chat + RAG install without `torch`/`diffusers`.)*
+
+### Optional: Local Models with Ollama
 
 ```bash
+# Required for local vector embeddings (semantic RAG)
+ollama pull nomic-embed-text
+
+# Compact chat models suited for 4 GB GPUs
 ollama pull llama3.2
+ollama pull qwen2.5-coder:3b
 ```
 
-> Note: cloud providers (OpenAI, Anthropic, Gemini, Mistral, Cohere, or an OpenAI-compatible endpoint) can be added and used instead of/alongside Ollama — see **Adding Cloud Providers** below. No provider is hardcoded as required at startup.
+Without Ollama, Doremon still works cleanly using cloud providers, cached PDF/file text, and BM25 hybrid retrieval (no zero vectors written to ChromaDB).
 
-**4. Run the Server**
+## Running the App
 
 ```bash
-python -m app.main
+# Web UI + API (defaults to http://127.0.0.1:8000)
+.venv/bin/python -m app.main
+
+# Lightweight chat-only mode (never imports torch/diffusers/chromadb)
+DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
+
+# Terminal CLI client
+.venv/bin/python cli.py
 ```
 
-This starts the FastAPI backend on `0.0.0.0:8000`.
+### Configuration (Environment Variables / `.env`)
 
-## 💻 Usage & UI Guide
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DOREMON_HOST` | `127.0.0.1` | Server bind host |
+| `DOREMON_PORT` | `8000` | Server port |
+| `DOREMON_ALLOWED_ORIGINS` | `http://127.0.0.1:8000,http://localhost:8000` | Comma-separated CORS origins |
+| `DOREMON_ENABLED_MODULES` | `all` | Comma-separated subset of `chat,rag,web,images,pdf_gen,coding_agent` |
+| `DOREMON_LOG_LEVEL` | `INFO` | Logging verbosity |
+| `DOREMON_LOG_FORMAT` | `text` | `text` or `json` |
+| `DOREMON_APPROVAL_TIMEOUT` | `120` | Seconds before pending tool approvals expire |
+| `DOREMON_MAX_DOC_CONTEXT_CHARS` | `24000` | Document context character budget |
+| `DOREMON_MAX_PDF_VISION_PAGES` | `5` | Max scanned PDF pages rendered for vision models |
+| `DOREMON_EMBED_MODEL` | `nomic-embed-text` | Ollama embedding model |
+| `DOREMON_SD_MODEL_ID` | `stablediffusionapi/realistic-vision-v51` | Stable Diffusion model ID |
 
-Open `http://localhost:8000` in your browser.
+## Key API Endpoints
 
-**Available Tools:**
+- **Chat & Health:** `GET /health`, `GET /chat` (SSE), `POST /cancel`
+- **Models & Providers:** `GET /models`, `POST /models/switch`, `POST /models/add`, `POST /models/remove`, `POST /models/pull`, `GET /providers`, `POST /providers/add`, `POST /providers/remove`
+- **Files, PDFs & Memory:** `POST /upload`, `GET /uploads/{filename}`, `POST /pdf/generate`, `GET /pdfs/{filename}`, `GET /memory/stats`, `GET /memory/recent`, `DELETE /memory/context`, `DELETE /memory/wipe`, `GET/POST /memory/facts`, `DELETE /memory/facts/{fact_id}`
+- **Images:** `POST /draw`, `GET /images/{filename}`, `POST /image/upload`, `POST /image/edit`, `POST /image/ai-edit`
+- **Sessions, Projects & Coding Agent:** `GET /sessions`, `POST /sessions/new`, `POST/DELETE /sessions/{session_id}`, `GET /personalities`, `POST /personalities/switch`, `GET /work-dir`, `POST /work-dir/set`, `GET /projects`, `POST /projects/switch`, `DELETE /projects/{project_id}`, `POST /git/undo`, `POST /git/redo`, `POST /approve/{req_id}`
 
-- 💬 **Chat:** Talk naturally. Doremon automatically pulls in relevant memory, recently uploaded documents, and live web search results as needed.
-- 🧠 **Switch Personality:** Choose between **Standard** chat and **Coding Agent** mode from the UI.
-- ⌨️ **Coding Agent:** Set a working directory, then ask Doremon to read/write/patch files, run shell commands (you'll be prompted to approve each command), or manage git history (`git_status`, `git_commit`, `git_undo`, `git_redo`).
-- 🎨 **Generate Images:** Enter a prompt and click the palette icon to generate with Stable Diffusion.
-- 🖌️ **Edit Images:** Upload an image for traditional edits (crop, resize, rotate, filters, text, borders) or AI-assisted img2img editing.
-- 📄 **Upload Files:** Upload PDFs, code, or text files — content is ingested into memory for later recall in that session.
-- 🧹 **Clear Context:** Reset the short-term context for the current session.
-- ⚙️ **Manage Models & Providers:** Add/remove local Ollama models, or register a cloud provider (with API key) and pick from its detected models.
-- 🧠 **Manage Memory:** View memory stats, browse recent memories, or wipe all stored memory.
-- 📂 **Sessions & Projects:** Create, switch, and delete chat sessions; switch between recent working-directory "projects."
+## CLI Commands
 
-### Adding Cloud Providers
-
-From the UI (or via `POST /providers/add`), register a provider with a name, type (`openai`, `anthropic`, `gemini`, or `openai_compatible`), and API key. Once added, its models become selectable from the model list. API keys are encrypted before being written to disk.
-
-### CLI Mode
-
-For a terminal-only chat client that doesn't require the web UI:
-
-```bash
-python cli.py
-```
-
-CLI commands:
-```
-/draw <prompt>    - Generate an image
+```text
+/draw <prompt>    - Generate an image (saved in images/)
 /read <path>      - Ingest a PDF into memory
 /model <name>     - Switch LLM model
 /list             - List all available models
 /clear            - Clear current chat context
 /wipe             - Wipe all vector memory
-/help             - Show the guide
+/help             - Show command guide
 /quit             - Exit
 ```
+
+## Running Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Currently **93 unit tests** covering security/path guards, provider adapters & native tool calling, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
 
 ## License
 
