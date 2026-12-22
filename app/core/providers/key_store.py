@@ -236,10 +236,12 @@ def save_key(provider: str, model_id: str, api_key: str = None):
         providers = data.setdefault("providers", {})
         if provider not in providers:
             defaults = DEFAULT_PROVIDERS.get(provider, {"type": "openai_compatible", "base_url": None})
-            providers[provider] = {**defaults, "api_key": _encrypt(api_key) if api_key else "", "models": []}
+            cleaned_key = (api_key or "").strip()
+            providers[provider] = {**defaults, "api_key": _encrypt(cleaned_key) if cleaned_key else "", "models": []}
         else:
-            if api_key:
-                providers[provider]["api_key"] = _encrypt(api_key)
+            cleaned_key = (api_key or "").strip()
+            if cleaned_key:
+                providers[provider]["api_key"] = _encrypt(cleaned_key)
         if model_id not in providers[provider]["models"]:
             providers[provider]["models"].append(model_id)
         data.setdefault("model_map", {})[model_id] = provider
@@ -266,7 +268,10 @@ def list_cloud_models() -> list[dict]:
             result.append({"model": m, "provider": provider})
             seen.add((provider, m))
     for provider in ENV_PROVIDER_DEFAULTS:
-        if _env_key_for_provider(provider) and provider not in data.get("providers", {}):
+        if not _env_key_for_provider(provider):
+            continue
+        stored = data.get("providers", {}).get(provider)
+        if not stored or (not stored.get("models") and not (stored.get("api_key") or "").strip()):
             for m in _env_models_for_provider(provider):
                 if (provider, m) not in seen:
                     result.append({"model": m, "provider": provider})

@@ -90,16 +90,29 @@
     display: flex; align-items: center; justify-content: space-between;
     padding: 5px 8px; border-radius: 5px; cursor: pointer;
     font-family: var(--mono); font-size: 11.5px; color: var(--text-sec);
+    gap: 4px;
   }
   .file-row:hover { background: var(--panel-2); color: var(--text); }
   .file-row.active { background: var(--accent-dim); color: var(--accent); }
+  .file-row.folder-row { color: var(--text); font-weight: 500; }
   .file-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .file-actions { display: inline-flex; gap: 2px; opacity: 0; flex-shrink: 0; }
+  .file-row:hover .file-actions { opacity: 1; }
+  @media (hover: none) { .file-actions { opacity: 0.75; } }
   .file-del {
-    opacity: 0; background: none; border: none; color: var(--text-muted);
-    cursor: pointer; font-size: 13px; padding: 0 2px;
+    background: none; border: none; color: var(--text-muted);
+    cursor: pointer; font-size: 12px; padding: 0 3px; line-height: 1;
   }
-  .file-row:hover .file-del { opacity: 1; }
   .file-del:hover { color: var(--danger); }
+  .file-del.rename:hover { color: var(--accent); }
+  .scaffold-bar {
+    display: flex; gap: 4px; padding: 6px; border-bottom: 1px solid var(--border);
+    align-items: center; background: var(--panel);
+  }
+  .scaffold-bar select {
+    flex: 1; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 6px; font-size: 11.5px; font-family: inherit;
+  }
   .new-file-box { display: none; padding: 6px; border-bottom: 1px solid var(--border); gap: 4px; }
   .new-file-box.open { display: flex; }
   .input {
@@ -216,18 +229,31 @@
   <!-- Files pane -->
   <section class="pane" id="pane-files">
     <div class="pane-head">
-      <span>FILES</span>
+      <span>PROJECT</span>
       <div style="display:flex;gap:4px;">
-        <button type="button" class="btn sm" id="new-file-btn" title="New file">+</button>
+        <button type="button" class="btn sm" id="new-file-btn" title="New file (supports paths like src/app.js)">+ File</button>
+        <button type="button" class="btn sm" id="new-folder-btn" title="New folder">+ Dir</button>
         <button type="button" class="btn sm" id="refresh-files-btn" title="Refresh">&#8635;</button>
       </div>
     </div>
+    <div class="scaffold-bar">
+      <select id="scaffold-select" aria-label="Project template">
+        <option value="web">Web App template</option>
+        <option value="python">Python template</option>
+        <option value="blank">Blank structure</option>
+      </select>
+      <button type="button" class="btn sm" id="scaffold-btn" title="Generate starter folder structure">Init</button>
+    </div>
     <div class="new-file-box" id="new-file-box">
-      <input type="text" class="input" id="new-file-input" placeholder="index.html" />
+      <input type="text" class="input" id="new-file-input" placeholder="src/app.js" />
       <button type="button" class="btn sm primary" id="new-file-create-btn">Create</button>
     </div>
+    <div class="new-file-box" id="new-folder-box">
+      <input type="text" class="input" id="new-folder-input" placeholder="src/components" />
+      <button type="button" class="btn sm primary" id="new-folder-create-btn">Mkdir</button>
+    </div>
     <div class="file-list" id="file-list">
-      <div class="empty-hint">Loading sandbox files...</div>
+      <div class="empty-hint">Loading project structure...</div>
     </div>
   </section>
 
@@ -277,6 +303,6 @@
 </main>
 
 <div id="toast"></div>
-<script src="/static/playground.js?v=2"></script>
+<script src="/static/playground.js?v=3"></script>
 </body>
 </html>

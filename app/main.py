@@ -16,13 +16,18 @@ from app.core.modules import get_enabled_modules, is_module_enabled, require_mod
 from app.core.providers import key_store
 from app.core.providers.base import sanitize_error
 from app.core.sandbox import (
+    create_sandbox_dir,
+    delete_sandbox_dir,
     export_sandbox_zip_bytes,
     get_sandbox_workspace,
     get_user_pdfs_dir,
     get_user_uploads_dir,
+    list_sandbox_dirs,
     list_sandbox_files,
     prune_expired_sandboxes,
     read_sandbox_file,
+    rename_sandbox_entry,
+    scaffold_sandbox_project,
     write_sandbox_file,
 )
 from app.core.security import get_current_user_id, is_sandbox_mode, is_valid_session_id, resolve_within, safe_filename
@@ -894,7 +899,76 @@ def sandbox_info(user_id: str = Depends(get_current_user_id)):
 @app.get("/sandbox/files", dependencies=[Depends(require_module("coding_agent"))])
 def sandbox_files(user_id: str = Depends(get_current_user_id)):
     ws = _active_sandbox_dir(user_id)
-    return {"files": list_sandbox_files(ws), "sandbox_mode": is_sandbox_mode()}
+    return {
+        "files": list_sandbox_files(ws),
+        "dirs": list_sandbox_dirs(ws),
+        "sandbox_mode": is_sandbox_mode(),
+    }
+
+
+class SandboxMkdirRequest(BaseModel):
+    path: str
+
+
+class SandboxRenameRequest(BaseModel):
+    old_path: str
+    new_path: str
+
+
+class SandboxScaffoldRequest(BaseModel):
+    template: str = "web"
+
+
+@app.post("/sandbox/mkdir", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_mkdir(req: SandboxMkdirRequest, user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    try:
+        info = create_sandbox_dir(ws, req.path)
+        from app.core.project_map import invalidate_project_map
+        invalidate_project_map(ws)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **info}
+
+
+@app.post("/sandbox/rename", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_rename(req: SandboxRenameRequest, user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    try:
+        info = rename_sandbox_entry(ws, req.old_path, req.new_path)
+        from app.core.project_map import invalidate_project_map
+        invalidate_project_map(ws)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Path not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **info}
+
+
+@app.delete("/sandbox/dir", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_delete_dir(path: str = Query(...), user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    try:
+        info = delete_sandbox_dir(ws, path)
+        from app.core.project_map import invalidate_project_map
+        invalidate_project_map(ws)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **info}
+
+
+@app.post("/sandbox/scaffold", dependencies=[Depends(require_module("coding_agent"))])
+def sandbox_scaffold(req: SandboxScaffoldRequest, user_id: str = Depends(get_current_user_id)):
+    ws = _active_sandbox_dir(user_id)
+    try:
+        info = scaffold_sandbox_project(ws, req.template)
+        from app.core.project_map import invalidate_project_map
+        invalidate_project_map(ws)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **info}
 
 
 @app.get("/sandbox/file", dependencies=[Depends(require_module("coding_agent"))])
@@ -937,13 +1011,14 @@ def sandbox_delete_file(path: str = Query(...), user_id: str = Depends(get_curre
 
 
 @app.get("/sandbox/export", dependencies=[Depends(require_module("coding_agent"))])
-def sandbox_export(user_id: str = Depends(get_current_user_id)):
+def sandbox_export(name: str = Query("doremon-project"), user_id: str = Depends(get_current_user_id)):
     ws = _active_sandbox_dir(user_id)
-    data = export_sandbox_zip_bytes(ws)
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "-", (name or "doremon-project")).strip("-.") or "doremon-project"
+    data = export_sandbox_zip_bytes(ws, root_name=safe_name)
     return Response(
         content=data,
         media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="doremon-sandbox.zip"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'},
     )
 
 

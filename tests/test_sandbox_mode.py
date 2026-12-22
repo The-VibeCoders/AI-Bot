@@ -70,16 +70,50 @@ class TestSandboxIsolationAndSecurity(unittest.TestCase):
         self.assertEqual(self.client.get("/sandbox/file?path=secret.txt", headers=self.hdr_a).status_code, 404)
         self.assertEqual(self.client.get("/sandbox/file?path=../sbx_visitor_bbbb2222/secret.txt", headers=self.hdr_a).status_code, 400)
 
-        zip_resp = self.client.get("/sandbox/export", headers=self.hdr_a)
+        zip_resp = self.client.get("/sandbox/export?name=my-app", headers=self.hdr_a)
         self.assertEqual(zip_resp.status_code, 200)
         self.assertIn("application/zip", zip_resp.headers.get("content-type", ""))
         with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
-            self.assertEqual(zf.namelist(), ["index.html"])
-            self.assertIn(b"Alice Sandbox", zf.read("index.html"))
+            self.assertEqual(zf.namelist(), ["my-app/index.html"])
+            self.assertIn(b"Alice Sandbox", zf.read("my-app/index.html"))
 
         del_r = self.client.delete("/sandbox/file?path=index.html", headers=self.hdr_a)
         self.assertEqual(del_r.status_code, 200)
         self.assertEqual(self.client.get("/sandbox/files", headers=self.hdr_a).json()["files"], [])
+
+    def test_sandbox_directories_rename_scaffold_and_zip(self):
+        mk = self.client.post("/sandbox/mkdir", json={"path": "src/components"}, headers=self.hdr_a)
+        self.assertEqual(mk.status_code, 200)
+        listing = self.client.get("/sandbox/files", headers=self.hdr_a).json()
+        self.assertIn("src", listing["dirs"])
+        self.assertIn("src/components", listing["dirs"])
+
+        # Traversal blocked on mkdir / rename / delete_dir
+        self.assertEqual(self.client.post("/sandbox/mkdir", json={"path": "../evil"}, headers=self.hdr_a).status_code, 400)
+        self.assertEqual(self.client.post("/sandbox/rename", json={"old_path": "src", "new_path": "../evil"}, headers=self.hdr_a).status_code, 400)
+        self.assertEqual(self.client.delete("/sandbox/dir?path=..", headers=self.hdr_a).status_code, 400)
+
+        ren = self.client.post("/sandbox/rename", json={"old_path": "src/components", "new_path": "src/ui"}, headers=self.hdr_a)
+        self.assertEqual(ren.status_code, 200)
+        self.assertIn("src/ui", self.client.get("/sandbox/files", headers=self.hdr_a).json()["dirs"])
+
+        sc = self.client.post("/sandbox/scaffold", json={"template": "web"}, headers=self.hdr_a)
+        self.assertEqual(sc.status_code, 200)
+        self.assertIn("index.html", sc.json()["created"])
+
+        zip_resp = self.client.get("/sandbox/export?name=demo-web", headers=self.hdr_a)
+        self.assertEqual(zip_resp.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+            names = zf.namelist()
+            self.assertIn("demo-web/index.html", names)
+            self.assertIn("demo-web/src/styles.css", names)
+            self.assertIn("demo-web/src/app.js", names)
+            self.assertIn("demo-web/src/ui/", names)
+            self.assertIn("demo-web/assets/", names)
+
+        dd = self.client.delete("/sandbox/dir?path=src/ui", headers=self.hdr_a)
+        self.assertEqual(dd.status_code, 200)
+        self.assertNotIn("src/ui", self.client.get("/sandbox/files", headers=self.hdr_a).json()["dirs"])
 
     def test_cross_visitor_sessions_and_pdf_isolation(self):
         sa = self.client.post("/sessions/new", headers=self.hdr_a).json()["id"]
@@ -182,6 +216,14 @@ class TestSandboxIsolationAndSecurity(unittest.TestCase):
         invalidate_project_map(ws)
         m3 = build_project_map(ws)
         self.assertIn("second.py", m3)
+
+    def test_key_store_env_fallback_when_stored_key_empty(self):
+        from app.core.providers import key_store
+        fake_store = {"providers": {"groq": {"type": "openai_compatible", "api_key": "", "base_url": "https://api.groq.com/openai/v1", "models": []}}, "model_map": {}}
+        with patch.object(key_store, "_load", return_value=fake_store), \
+             patch.dict(os.environ, {"GROQ_API_KEY": "gsk_env_test", "GROQ_MODELS": "llama-3.1-8b-instant"}, clear=False):
+            models = key_store.list_cloud_models()
+            self.assertIn({"model": "llama-3.1-8b-instant", "provider": "groq"}, models)
 
 
 class TestModelRouterUpgrades(unittest.TestCase):

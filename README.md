@@ -71,11 +71,14 @@ AI-Bot/
 │   │   ├── logging_config.py             # Text / JSON structured logging
 │   │   ├── memory_manager.py             # Rolling summaries, fact cues, noise filtering
 │   │   ├── modules.py                    # Feature flags & FastAPI require_module() guard
-│   │   ├── project_map.py                # Automatic workspace map builder
-│   │   ├── security.py                   # Path jail, safe filenames, session ID validation
+│   │   ├── project_map.py                # Cached workspace map builder (mtime-signature invalidation)
+│   │   ├── sandbox.py                    # Per-visitor sandbox dirs, tree ops, templates, safe shell & ZIP export
+│   │   ├── security.py                   # Sandbox client IDs, path jail, safe filenames, session validation
 │   │   ├── storage.py                    # SQLite persistence + one-time JSON migration
 │   │   ├── tenancy.py                    # Multi-tenant registry, hashed API keys, RPM limiter
 │   │   ├── understanding.py              # TurnPlan router, budgets, JSON repair, schema validation
+│   │   ├── installer.py                  # Hardware probe, modular package setup, doctor
+│   │   └── widget_installer.py           # Auto-inject widget snippet into HTML/React/Next/WP sites
 │   │   └── providers/
 │   │       ├── base.py                   # LLMProvider ABC, retries, raw-header helper, error classifier
 │   │       ├── manager.py                # Model ID -> provider resolution
@@ -107,13 +110,15 @@ AI-Bot/
 │       ├── image_intent.py               # Natural-language image prompt detector
 │       └── search_intent.py              # Smart auto web-search detector
 ├── static/
-│   ├── index.html                        # Minimal obsidian SPA frontend
-│   ├── styles.css                        # Unified design tokens & modal system
-│   ├── App.js                            # Composer, streaming, modals, router badges, chat menu
+│   ├── index.html                        # Responsive minimal obsidian SPA frontend
+│   ├── styles.css                        # Unified design tokens, mobile drawer, 100dvh, safe-area insets
+│   ├── App.js                            # Composer, streaming, modals, router badges, tab-only BYOK
+│   ├── playground.html                   # Responsive 3-pane / tabbed Coding Sandbox Playground
+│   ├── playground.js                     # Collapsible folder tree, scaffold, rename/mkdir/del, live preview, ZIP
 │   ├── portal.html                       # Standalone 3-step website bot customer portal
 │   ├── portal.js                         # Portal crawl, guardrails, BYOK, and embed logic
 │   └── widget.js                         # Self-contained Shadow DOM embeddable chat widget
-├── tests/                                # 22 unit test suites (131 tests)
+├── tests/                                # 23 unit test suites (145 tests)
 ├── integrations/wordpress/               # Ready-to-zip WordPress auto-embed plugin
 ├── install.sh                            # One-line Linux/macOS modular installer
 ├── install.ps1                           # One-line Windows PowerShell modular installer
@@ -136,9 +141,19 @@ AI-Bot/
 
 *(Runtime-generated and gitignored: `data/`, `sessions/`, `projects/`, `chroma_db/`, `uploads/`, `images/`, `pdfs/`, `static/thumbnails/`, `provider_keys.json`, `.secret_key`, `.venv/`.)*
 
-## Quick Install (One-Line Installer)
+## Download Project & Quick Install
 
-**Linux / macOS:**
+**Download full source as ZIP:**
+- Direct download: https://github.com/The-VibeCoders/AI-Bot/archive/refs/heads/main.zip
+- Or inside the app: **Settings → System → Download Engine ZIP** (or **`/playground` → Download ZIP** to export your private Coding Sandbox project with full folder structure).
+
+**Git clone:**
+```bash
+git clone https://github.com/The-VibeCoders/AI-Bot.git
+cd AI-Bot
+```
+
+**Linux / macOS (One-Line Modular Installer):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/The-VibeCoders/AI-Bot/main/install.sh | bash
 ```
@@ -217,8 +232,10 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 | `DOREMON_HOST` | `127.0.0.1` | Server bind host |
 | `DOREMON_PORT` | `8000` | Server port |
 | `DOREMON_ALLOWED_ORIGINS` | `http://127.0.0.1:8000,http://localhost:8000` | Comma-separated CORS origins |
-| `DOREMON_ENABLED_MODULES` | `all` | Comma-separated subset of `chat,rag,web,images,pdf_gen,coding_agent` |
-| `DOREMON_AUTH_REQUIRED` | `false` | Require `sk_live_` admin API key on `/v1/*` management routes |
+| `DOREMON_ENABLED_MODULES` | `all` | Comma-separated subset of `chat,rag,web,images,pdf_gen,coding_agent,website_bot` |
+| `DOREMON_SANDBOX_MODE` | `false` | Isolate chats, PDFs, uploads, and coding workspace per visitor (`sbx_<id>`) |
+| `DOREMON_SANDBOX_TTL_HOURS` | `24` | Auto-prune idle sandbox directories older than this many hours |
+| `DOREMON_AUTH_REQUIRED` | `false` | Require `sk_live_` admin API key on `/v1/*` and global mutating routes |
 | `DOREMON_RATE_LIMIT_RPM` | `60` | Default sliding-window RPM rate limit |
 | `DOREMON_LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DOREMON_LOG_FORMAT` | `text` | `text` or `json` |
@@ -230,7 +247,7 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 
 ## Key API Endpoints
 
-- **Chat & Health:** `GET /health`, `GET /ready`, `GET /portal`, `GET /chat` (SSE), `POST /cancel`
+- **Chat, Health & Sandbox:** `GET /health`, `GET /ready`, `GET /portal`, `GET /playground`, `GET /chat` (SSE, supports tab-only `X-User-API-Key`), `POST /cancel`, `GET /sandbox/info`, `GET /sandbox/files`, `GET/PUT/DELETE /sandbox/file`, `POST /sandbox/mkdir`, `POST /sandbox/rename`, `DELETE /sandbox/dir`, `POST /sandbox/scaffold`, `GET /sandbox/export` (ZIP)
 - **Models, Routing & Providers:** `GET /models`, `GET /models/status`, `POST /models/switch`, `POST /models/budget`, `POST /models/reset-cooldown`, `POST /models/add`, `POST /models/remove`, `POST /models/pull`, `GET /providers`, `POST /providers/add`, `POST /providers/remove`
 - **Files, Library, PDFs & Memory:** `POST /upload`, `GET /uploads/{filename}`, `GET /images`, `GET /pdfs`, `POST /pdf/generate`, `GET /pdfs/{filename}`, `GET /memory/stats`, `GET /memory/recent`, `DELETE /memory/context`, `DELETE /memory/wipe`, `GET/POST /memory/facts`, `DELETE /memory/facts/{fact_id}`
 - **Images:** `POST /draw`, `GET /images/{filename}`, `POST /image/upload`, `POST /image/edit`, `POST /image/ai-edit`
@@ -256,7 +273,7 @@ DOREMON_ENABLED_MODULES=chat .venv/bin/python -m app.main
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Currently **131 unit tests** covering security/path guards, modular installer/`doremon` CLI/hardware probe/doctor/widget auto-injector/`quick-bot`, provider adapters & native tool calling, raw rate-limit header capture, token-aware `ModelRouter` & auto-failover, multi-tenancy/BYOK encrypted keys/same-domain website crawler/SHA-256 dedup/guardrails/page-aware citations/bot doc upload & deletion/BM25 `strict_rag`/widget CORS/SSE streaming/pre-token failover, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, full-history preservation, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
+Currently **145 unit tests** covering security/path guards, private per-visitor web sandbox & directory/template/ZIP export, `ModelRouter` latency/task scoring & exponential cooldown backoff, modular installer/`doremon` CLI/hardware probe/doctor/widget auto-injector/`quick-bot`, provider adapters & native tool calling, env-var provider fallback, raw rate-limit header capture, multi-tenancy/BYOK encrypted keys/same-domain website crawler/SHA-256 dedup/guardrails/page-aware citations/bot doc upload & deletion/BM25 `strict_rag`/widget CORS/SSE streaming/pre-token failover, 4-tier PDF fallback & generation, BM25/RRF search, `TurnPlan` & tool validation, Coding Agent verification & rollback, SQLite persistence & migration, full-history preservation, memory summarization, feature-flag gating, image intent & VRAM optimization, and CLI events.
 
 ## License
 

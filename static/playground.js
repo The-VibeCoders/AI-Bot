@@ -87,6 +87,174 @@
     }
   }
 
+  const collapsedDirs = new Set();
+
+  function buildTree(files, dirs) {
+    const root = { name: '', path: '', dirs: new Map(), files: [] };
+    const ensureDir = (dirPath) => {
+      if (!dirPath) return root;
+      const parts = dirPath.split('/').filter(Boolean);
+      let node = root;
+      let cur = '';
+      for (const part of parts) {
+        cur = cur ? `${cur}/${part}` : part;
+        if (!node.dirs.has(part)) {
+          node.dirs.set(part, { name: part, path: cur, dirs: new Map(), files: [] });
+        }
+        node = node.dirs.get(part);
+      }
+      return node;
+    };
+    (dirs || []).forEach(d => ensureDir(d));
+    (files || []).forEach(f => {
+      const idx = f.path.lastIndexOf('/');
+      const parentPath = idx >= 0 ? f.path.slice(0, idx) : '';
+      const baseName = idx >= 0 ? f.path.slice(idx + 1) : f.path;
+      const parent = ensureDir(parentPath);
+      parent.files.push({ ...f, name: baseName });
+    });
+    return root;
+  }
+
+  function renderTreeNode(node, depth, container) {
+    const sortedDirs = Array.from(node.dirs.values()).sort((a, b) => a.name.localeCompare(b.name));
+    sortedDirs.forEach(d => {
+      const isCollapsed = collapsedDirs.has(d.path);
+      const row = document.createElement('div');
+      row.className = 'file-row folder-row';
+      row.style.paddingLeft = `${8 + depth * 12}px`;
+      const name = document.createElement('span');
+      name.className = 'file-row-name';
+      name.textContent = `${isCollapsed ? '▸' : '▾'} ${d.name}/`;
+      name.title = d.path;
+      name.onclick = () => {
+        if (collapsedDirs.has(d.path)) collapsedDirs.delete(d.path);
+        else collapsedDirs.add(d.path);
+        refreshFiles(true);
+      };
+      const actions = document.createElement('span');
+      actions.className = 'file-actions';
+      const ren = document.createElement('button');
+      ren.className = 'file-del rename';
+      ren.type = 'button';
+      ren.title = 'Rename folder';
+      ren.textContent = '✎';
+      ren.onclick = async (e) => {
+        e.stopPropagation();
+        const next = prompt(`Rename folder "${d.path}" to:`, d.path);
+        if (!next || next.trim() === d.path) return;
+        try {
+          await api('/sandbox/rename', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ old_path: d.path, new_path: next.trim() }),
+          });
+          if (activeFilePath && activeFilePath.startsWith(d.path + '/')) {
+            activeFilePath = next.trim() + activeFilePath.slice(d.path.length);
+            activeLabel.textContent = activeFilePath;
+          }
+          refreshFiles(true);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+      const del = document.createElement('button');
+      del.className = 'file-del';
+      del.type = 'button';
+      del.title = 'Delete folder';
+      del.textContent = '×';
+      del.onclick = async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Delete folder "${d.path}" and all contents?`)) return;
+        try {
+          await api(`/sandbox/dir?path=${encodeURIComponent(d.path)}`, { method: 'DELETE' });
+          if (activeFilePath && activeFilePath.startsWith(d.path + '/')) {
+            activeFilePath = null;
+            editorEl.value = '';
+            activeLabel.textContent = 'No file selected';
+            saveBtn.disabled = true;
+            updatePreview();
+          }
+          refreshFiles(true);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+      actions.appendChild(ren);
+      actions.appendChild(del);
+      row.appendChild(name);
+      row.appendChild(actions);
+      container.appendChild(row);
+      if (!isCollapsed) renderTreeNode(d, depth + 1, container);
+    });
+
+    const sortedFiles = [...node.files].sort((a, b) => a.name.localeCompare(b.name));
+    sortedFiles.forEach(f => {
+      const row = document.createElement('div');
+      row.className = 'file-row' + (f.path === activeFilePath ? ' active' : '');
+      row.dataset.path = f.path;
+      row.style.paddingLeft = `${10 + depth * 12}px`;
+      const name = document.createElement('span');
+      name.className = 'file-row-name';
+      name.textContent = f.name;
+      name.title = `${f.path} (${f.size_bytes} bytes)`;
+      name.onclick = () => openFile(f.path);
+      const actions = document.createElement('span');
+      actions.className = 'file-actions';
+      const ren = document.createElement('button');
+      ren.className = 'file-del rename';
+      ren.type = 'button';
+      ren.title = 'Rename / move file';
+      ren.textContent = '✎';
+      ren.onclick = async (e) => {
+        e.stopPropagation();
+        const next = prompt(`Rename/move "${f.path}" to:`, f.path);
+        if (!next || next.trim() === f.path) return;
+        try {
+          await api('/sandbox/rename', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ old_path: f.path, new_path: next.trim() }),
+          });
+          if (activeFilePath === f.path) {
+            activeFilePath = next.trim();
+            activeLabel.textContent = activeFilePath;
+          }
+          refreshFiles(true);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+      const del = document.createElement('button');
+      del.className = 'file-del';
+      del.type = 'button';
+      del.title = 'Delete file';
+      del.textContent = '×';
+      del.onclick = async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Delete ${f.path}?`)) return;
+        try {
+          await api(`/sandbox/file?path=${encodeURIComponent(f.path)}`, { method: 'DELETE' });
+          if (activeFilePath === f.path) {
+            activeFilePath = null;
+            editorEl.value = '';
+            activeLabel.textContent = 'No file selected';
+            saveBtn.disabled = true;
+            updatePreview();
+          }
+          refreshFiles(true);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+      actions.appendChild(ren);
+      actions.appendChild(del);
+      row.appendChild(name);
+      row.appendChild(actions);
+      container.appendChild(row);
+    });
+  }
+
   async function refreshFiles(keepSelection = true) {
     try {
       const [info, data] = await Promise.all([api('/sandbox/info'), api('/sandbox/files')]);
@@ -99,45 +267,13 @@
         exportBtn.href = `/sandbox/export?client_id=${encodeURIComponent(clientId)}`;
       }
       const files = data.files || [];
-      if (!files.length) {
-        fileListEl.innerHTML = '<div class="empty-hint">Your sandbox is empty.<br/>Click <b>+</b> to create a file or ask the Coding Agent to build a project.</div>';
+      const dirs = data.dirs || [];
+      if (!files.length && !dirs.length) {
+        fileListEl.innerHTML = '<div class="empty-hint">Your project is empty.<br/>Pick a template above (<b>Init</b>), click <b>+ File</b> / <b>+ Dir</b>, or ask the Coding Agent to build a project.</div>';
         return;
       }
       fileListEl.innerHTML = '';
-      files.forEach(f => {
-        const row = document.createElement('div');
-        row.className = 'file-row' + (f.path === activeFilePath ? ' active' : '');
-        const name = document.createElement('span');
-        name.className = 'file-row-name';
-        name.textContent = f.path;
-        name.title = `${f.path} (${f.size_bytes} bytes)`;
-        name.onclick = () => openFile(f.path);
-        const del = document.createElement('button');
-        del.className = 'file-del';
-        del.type = 'button';
-        del.title = 'Delete file';
-        del.textContent = '×';
-        del.onclick = async (e) => {
-          e.stopPropagation();
-          if (!confirm(`Delete ${f.path}?`)) return;
-          try {
-            await api(`/sandbox/file?path=${encodeURIComponent(f.path)}`, { method: 'DELETE' });
-            if (activeFilePath === f.path) {
-              activeFilePath = null;
-              editorEl.value = '';
-              activeLabel.textContent = 'No file selected';
-              saveBtn.disabled = true;
-              updatePreview();
-            }
-            refreshFiles(true);
-          } catch (err) {
-            showToast(err.message);
-          }
-        };
-        row.appendChild(name);
-        row.appendChild(del);
-        fileListEl.appendChild(row);
-      });
+      renderTreeNode(buildTree(files, dirs), 0, fileListEl);
       if (!keepSelection && files.length && !activeFilePath) {
         const preferred = files.find(f => f.path.endsWith('index.html')) || files[0];
         openFile(preferred.path);
@@ -157,7 +293,7 @@
       activeLabel.textContent = activeFilePath;
       updatePreview();
       document.querySelectorAll('.file-row').forEach(el => {
-        el.classList.toggle('active', el.querySelector('.file-row-name')?.textContent === activeFilePath);
+        el.classList.toggle('active', el.dataset.path === activeFilePath);
       });
       if (window.innerWidth <= 1024 && typeof setMobilePane === 'function') {
         setMobilePane('editor');
@@ -237,9 +373,51 @@
 
   const newFileBox = document.getElementById('new-file-box');
   const newFileInput = document.getElementById('new-file-input');
+  const newFolderBox = document.getElementById('new-folder-box');
+  const newFolderInput = document.getElementById('new-folder-input');
   document.getElementById('new-file-btn').onclick = () => {
+    newFolderBox.classList.remove('open');
     newFileBox.classList.toggle('open');
     if (newFileBox.classList.contains('open')) newFileInput.focus();
+  };
+  document.getElementById('new-folder-btn').onclick = () => {
+    newFileBox.classList.remove('open');
+    newFolderBox.classList.toggle('open');
+    if (newFolderBox.classList.contains('open')) newFolderInput.focus();
+  };
+  async function createNewFolder() {
+    const p = newFolderInput.value.trim();
+    if (!p) return;
+    try {
+      await api('/sandbox/mkdir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: p }),
+      });
+      newFolderInput.value = '';
+      newFolderBox.classList.remove('open');
+      showToast(`Created folder ${p}`);
+      await refreshFiles(true);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+  document.getElementById('new-folder-create-btn').onclick = createNewFolder;
+  newFolderInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') createNewFolder(); });
+
+  document.getElementById('scaffold-btn').onclick = async () => {
+    const tpl = document.getElementById('scaffold-select').value || 'web';
+    try {
+      const res = await api('/sandbox/scaffold', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ template: tpl }),
+      });
+      showToast(`Created ${res.created.length} item(s) (${tpl})`);
+      await refreshFiles(false);
+    } catch (err) {
+      showToast(err.message);
+    }
   };
   document.getElementById('refresh-files-btn').onclick = () => refreshFiles(true);
   async function createNewFile() {
