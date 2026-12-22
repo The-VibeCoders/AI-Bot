@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: doremon-ai
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /ready
+    envVars:
+      - key: DOREMON_HOST
+        value: "0.0.0.0"
+      - key: DOREMON_ENABLED_MODULES
+        value: "chat,rag"
+      - key: DOREMON_AUTH_REQUIRED
+        value: "true"
+      - key: DOREMON_RATE_LIMIT_RPM
+        value: "60"
+      - key: DOREMON_LOG_LEVEL
+        value: "INFO"
+      - key: DOREMON_LOG_FORMAT
+        value: "json"
+      # Set DOREMON_ALLOWED_ORIGINS in the Render Dashboard after first deploy
+      # to your assigned URL, e.g. https://doremon-ai.onrender.com
