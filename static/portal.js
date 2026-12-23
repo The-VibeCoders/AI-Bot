@@ -513,5 +513,12 @@
     }
   };
 
+  // A Website Bot-only deployment serves this page at "/", so there is no workspace to link to.
+  fetch("/ready").then((r) => r.json()).then(({ enabled_modules: m }) => {
+    if (m.filter((x) => x !== "chat" && x !== "rag").join() === "website_bot") {
+      document.getElementById("p-workspace-link").remove();
+    }
+  });
+
   loadAll();
 })();

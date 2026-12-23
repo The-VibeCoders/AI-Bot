@@ -5,7 +5,7 @@ import tempfile
 import shutil
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -78,6 +78,23 @@ async def widget_cors_middleware(request: Request, call_next):
         return response
     return await call_next(request)
 
+def _website_bot_only() -> bool:
+    """True when the deployment ships just the Website Bot (plus its chat core and RAG)."""
+    return get_enabled_modules() - {"chat", "rag"} == {"website_bot"}
+
+
+@app.middleware("http")
+async def website_bot_only_middleware(request: Request, call_next):
+    path = request.url.path
+    if (
+        _website_bot_only()
+        and path not in ("/", "/portal", "/ready", "/health")
+        and not path.startswith(("/static/", "/v1/"))
+    ):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return await call_next(request)
+
+
 bot = LocalDoremonMaster()
 tenancy = TenancyStore()
 rate_limiter = RateLimiter()
@@ -92,8 +109,9 @@ app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), na
 
 @app.get("/")
 def index():
+    page = "portal.html" if _website_bot_only() else "index.html"
     return FileResponse(
-        os.path.join(BASE_DIR, "static", "index.html"),
+        os.path.join(BASE_DIR, "static", page),
         headers={"Cache-Control": "no-store"},
     )
 
