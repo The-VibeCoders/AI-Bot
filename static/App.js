@@ -333,10 +333,10 @@ async function refreshProjects() {
       const pPath = (p.path || '').toLowerCase().replace(/\\/g, '/');
       const isActive = currentDir && pPath === currentDir;
       return `
-      <div class="project-item ${isActive ? 'project-active' : ''}" data-id="${p.id}" data-path="${p.path}" title="${p.path}">
+      <div class="project-item ${isActive ? 'project-active' : ''}" data-id="${escapeHtml(p.id)}" data-path="${escapeHtml(p.path)}" title="${escapeHtml(p.path)}">
         <span class="project-icon">${isActive ? '📂' : '📁'}</span>
-        <span class="project-name">${p.name}</span>
-        <span class="project-date">${new Date(p.timestamp * 1000).toLocaleDateString()}</span>
+        <span class="project-name">${escapeHtml(p.name)}</span>
+        <span class="project-date">${escapeHtml(new Date(p.timestamp * 1000).toLocaleDateString())}</span>
         <button class="project-delete" title="Remove from recent">✕</button>
       </div>`;
     }).join('');
@@ -373,6 +373,12 @@ async function refreshProjects() {
 }
 
 // ── Functions ────────────────────────────────────────────────────
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
 function showToast(msg) {
   toast.textContent = msg;
   toast.classList.add('show');
@@ -403,7 +409,7 @@ function renderPendingAttachments() {
     if (info.file_size_display) meta.push(info.file_size_display);
     const metaStr = meta.length ? ` (${meta.join(', ')})` : '';
     chip.innerHTML = `
-      <span>📄 ${att.displayName || att.filename}${metaStr}</span>
+      <span>📄 ${escapeHtml((att.displayName || att.filename) + metaStr)}</span>
       <span style="cursor:pointer;color:var(--danger);font-weight:bold;" onclick="removePendingAttachment(${idx})">&times;</span>
     `;
     container.appendChild(chip);
@@ -589,6 +595,19 @@ async function refreshStats() {
   } catch(e) {}
 }
 
+function reattachMediaNodes(bubble) {
+  if (bubble && Array.isArray(bubble._mediaNodes) && bubble._mediaNodes.length > 0) {
+    bubble._mediaNodes.forEach(node => bubble.appendChild(node));
+  }
+}
+
+function appendStreamedMedia(bubble, node) {
+  if (!bubble) return;
+  if (!Array.isArray(bubble._mediaNodes)) bubble._mediaNodes = [];
+  bubble._mediaNodes.push(node);
+  bubble.appendChild(node);
+}
+
 // ── Markdown Rendering ──────────────────────────────────────
 function renderMarkdown(bubble) {
   const raw = bubble.getAttribute('data-raw') || bubble.textContent;
@@ -596,9 +615,12 @@ function renderMarkdown(bubble) {
 
   let html;
   try {
-    html = marked.parse(raw, { breaks: true, gfm: true });
+    const parsed = marked.parse(raw, { breaks: true, gfm: true });
+    html = (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function')
+      ? window.DOMPurify.sanitize(parsed)
+      : `<p>${escapeHtml(raw).replace(/\n/g, '<br/>')}</p>`;
   } catch(e) {
-    html = `<p>${raw.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
+    html = `<p>${escapeHtml(raw)}</p>`;
   }
 
   bubble.innerHTML = html;
@@ -637,6 +659,7 @@ function renderMarkdown(bubble) {
     block.parentNode.replaceChild(wrapper, block);
   });
 
+  reattachMediaNodes(bubble);
   try { hljs.highlightAll(); } catch(e) {}
   chatWindow.scrollTop = chatWindow.scrollHeight;
 }
@@ -664,8 +687,8 @@ function renderFilePreviewCard(att) {
   if (fileType === 'pdf' || fileName.toLowerCase().endsWith('.pdf')) {
     icon = '📄';
     openLabel = 'Open PDF';
-    if (thumbUrl) {
-      iconHtml = `<img class="pdf-thumb" src="${thumbUrl}" alt="PDF preview" loading="lazy"/>`;
+    if (thumbUrl && (thumbUrl.startsWith('/') || thumbUrl.startsWith('https://'))) {
+      iconHtml = `<img class="pdf-thumb" src="${escapeHtml(thumbUrl)}" alt="PDF preview" loading="lazy"/>`;
     } else {
       iconHtml = `<div class="pdf-thumb pdf-thumb-placeholder">📄</div>`;
     }
@@ -675,7 +698,7 @@ function renderFilePreviewCard(att) {
     icon = '🖼️';
     openLabel = 'View Image';
     if (thumbUrl && thumbUrl.startsWith('/uploads/')) {
-      iconHtml = `<img class="pdf-thumb" src="${thumbUrl}" alt="Image preview" style="object-fit:cover;" loading="lazy"/>`;
+      iconHtml = `<img class="pdf-thumb" src="${escapeHtml(thumbUrl)}" alt="Image preview" style="object-fit:cover;" loading="lazy"/>`;
     } else {
       iconHtml = `<div class="pdf-thumb pdf-thumb-placeholder">🖼️</div>`;
     }
@@ -690,14 +713,15 @@ function renderFilePreviewCard(att) {
     metaParts.push('File');
   }
 
+  const safeHref = `/uploads/${encodeURIComponent(fileName)}`;
   card.innerHTML = `
     ${iconHtml}
     <div class="pdf-card-body">
-      <div class="pdf-card-name">${displayName}</div>
+      <div class="pdf-card-name">${escapeHtml(displayName)}</div>
       <div class="pdf-card-meta">
-        <span>${metaParts.join(' · ')}</span>
+        <span>${escapeHtml(metaParts.join(' · '))}</span>
       </div>
-      <a href="/uploads/${fileName}" target="_blank" class="pdf-open-btn" title="${openLabel}">📂 ${openLabel}</a>
+      <a href="${safeHref}" target="_blank" rel="noopener noreferrer" class="pdf-open-btn" title="${escapeHtml(openLabel)}">📂 ${escapeHtml(openLabel)}</a>
     </div>
   `;
   return card;
@@ -738,22 +762,6 @@ function addAttachmentMessage(att) {
   bubble.className = 'msg user attachment';
   const card = renderFilePreviewCard(att);
   bubble.appendChild(card);
-  chatWindow.appendChild(bubble);
-  chatWindow.scrollTop = chatWindow.scrollHeight;
-}
-
-function addAttachmentMessage(att) {
-  const bubble = document.createElement('div');
-  bubble.className = 'msg user attachment';
-  const fileName = att.filename || att;
-  const displayName = att.displayName || fileName;
-  bubble.innerHTML = `
-    <div class="attachment-container">
-      <span class="attachment-icon">📄</span>
-      <a href="/uploads/${fileName}" target="_blank" class="attachment-name" style="color:var(--accent); text-decoration:none;">${displayName}</a>
-      <span class="attachment-status">Uploaded</span>
-    </div>
-  `;
   chatWindow.appendChild(bubble);
   chatWindow.scrollTop = chatWindow.scrollHeight;
 }
@@ -815,6 +823,7 @@ async function sendMessage() {
           botBubble.setAttribute('data-raw', raw);
           const cleanDisplay = raw.replace(/```tool_call[\s\S]*?```/gi, '').replace(/\[\[TOOL_CALL:[\s\S]*?\]\]/g, '').trim();
           botBubble.textContent = cleanDisplay;
+          reattachMediaNodes(botBubble);
         } else if (d.type === 'model_status' && d.model) {
           showToast(`Model: ${d.model} (${d.reason || 'auto'})`);
           if (activeModelLabel && d.reason && d.reason.startsWith('failover')) {
@@ -832,7 +841,7 @@ async function sendMessage() {
           img.style.maxWidth = '100%';
           img.style.borderRadius = '8px';
           img.style.marginTop = '12px';
-          botBubble.appendChild(img);
+          appendStreamedMedia(botBubble, img);
         } else if (d.type === 'pdf' && d.filename) {
           const card = document.createElement('div');
           card.className = 'pdf-preview-card';
@@ -856,7 +865,7 @@ async function sendMessage() {
           body.appendChild(link);
           card.appendChild(icon);
           card.appendChild(body);
-          botBubble.appendChild(card);
+          appendStreamedMedia(botBubble, card);
         } else if (d.type === 'approval') {
           showApprovalDialog(d.req_id, d.tool, d.args);
         } else if (d.type === 'approval_result') {
@@ -937,6 +946,7 @@ async function sendMessage() {
     activeBotBubble = null;
     botBubble.classList.remove('streaming');
     botBubble.textContent = 'Error: ' + e.message;
+    reattachMediaNodes(botBubble);
     refreshSessions();
   }
 }
@@ -1134,7 +1144,7 @@ function createLoadingSpinner(text) {
   el.className = 'gen-loading';
   el.innerHTML = `
     <div class="gen-spinner"><div class="spinner-ring"></div></div>
-    <div class="gen-status">${text}</div>
+    <div class="gen-status">${escapeHtml(text)}</div>
   `;
   return el;
 }
@@ -2646,7 +2656,7 @@ document.getElementById('pdf-gen-submit')?.addEventListener('click', async () =>
   }
   const r = await fetch('/pdf/generate', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Client-ID': getClientId() },
     body: JSON.stringify({ title, content, filename }),
   });
   const data = await r.json();
@@ -2659,12 +2669,12 @@ document.getElementById('pdf-gen-submit')?.addEventListener('click', async () =>
     card.style.marginTop = '10px';
     const link = document.createElement('a');
     link.className = 'pdf-open-btn';
-    link.href = data.url;
+    link.href = isSandboxMode ? `${data.url}?client_id=${encodeURIComponent(getClientId())}` : data.url;
     link.target = '_blank';
     link.rel = 'noopener';
     link.textContent = 'Download PDF';
     card.appendChild(link);
-    bubble.appendChild(card);
+    appendStreamedMedia(bubble, card);
     showToast('PDF generated');
   } else {
     showToast(data.message || data.detail || 'PDF generation failed');

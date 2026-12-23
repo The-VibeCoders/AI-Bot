@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Inquiry Assistant</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: #f3f4f6; color: #111827; }
+    header { background: #2563eb; color: #fff; padding: 14px 18px; font-weight: 600; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+    header small { font-weight: 400; opacity: 0.9; font-size: 12px; }
+    #msgs { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; max-width: 720px; width: 100%; margin: 0 auto; }
+    .msg { max-width: 82%; padding: 10px 14px; border-radius: 14px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-wrap: break-word; }
+    .msg.user { align-self: flex-end; background: #2563eb; color: #fff; }
+    .msg.bot { align-self: flex-start; background: #fff; border: 1px solid #e5e7eb; }
+    .chips { max-width: 720px; width: 100%; margin: 0 auto; padding: 8px 16px 0; display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip { border: 1px solid #d1d5db; background: #fff; border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer; }
+    form { background: #fff; border-top: 1px solid #e5e7eb; padding: 12px 16px; display: flex; justify-content: center; }
+    .form-inner { display: flex; gap: 8px; max-width: 720px; width: 100%; }
+    input { flex: 1; border: 1px solid #d1d5db; border-radius: 999px; padding: 10px 14px; font-size: 14px; outline: none; }
+    button.send { border: none; border-radius: 999px; background: #2563eb; color: #fff; padding: 0 18px; font-weight: 600; cursor: pointer; }
+    footer { text-align: center; font-size: 11px; color: #6b7280; padding: 4px 12px 8px; background: #fff; }
+  </style>
+</head>
+<body>
+  <header id="head">
+    <span id="bot-name">Inquiry Assistant</span>
+    <small>Services · Careers · General Inquiries</small>
+  </header>
+  <div class="chips" id="chips"></div>
+  <main id="msgs"></main>
+  <form id="form">
+    <div class="form-inner">
+      <input id="input" maxlength="1500" placeholder="Ask about our services, open roles, or general inquiries..." />
+      <button class="send" id="send-btn" type="submit">Send</button>
+    </div>
+  </form>
+  <footer id="foot">Only answers service, career, and general inquiry questions. Sensitive info is never shared.</footer>
+  <script>
+    (() => {
+      const slug = decodeURIComponent(window.location.pathname.split("/chat/")[1].split("/")[0] || "");
+      const storageKey = `wb_hosted_${slug}`;
+      let sessionId = null;
+      try { sessionId = localStorage.getItem(storageKey); } catch (_) {}
+
+      const msgs = document.getElementById("msgs");
+      const input = document.getElementById("input");
+      let accent = "#2563eb";
+
+      function safeColor(v) { return /^#[0-9a-fA-F]{3,8}$/.test(v || "") ? v : "#2563eb"; }
+      function safeUrl(v) { return typeof v === "string" && /^https?:\/\//i.test(v) ? v : ""; }
+
+      function addBubble(role, text, url) {
+        const el = document.createElement("div");
+        el.className = `msg ${role}`;
+        if (role === "user") el.style.background = accent;
+        el.textContent = text;
+        const safe = safeUrl(url);
+        if (role === "bot" && safe) {
+          el.appendChild(document.createElement("br"));
+          const a = document.createElement("a");
+          a.href = safe; a.target = "_blank"; a.rel = "noopener noreferrer";
+          a.style.color = accent; a.textContent = "Official contact page";
+          el.appendChild(a);
+        }
+        msgs.appendChild(el);
+        msgs.scrollTop = msgs.scrollHeight;
+        return el;
+      }
+
+      async function send(text) {
+        const trimmed = (text || "").trim();
+        if (!trimmed) return;
+        input.value = "";
+        addBubble("user", trimmed);
+        const botEl = addBubble("bot", "...");
+        try {
+          const r = await fetch("/v1/widget/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: trimmed, session_id: sessionId, bot_slug: slug }),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) { botEl.textContent = d.detail || "Unable to respond right now."; return; }
+          if (d.session_id) {
+            sessionId = d.session_id;
+            try { localStorage.setItem(storageKey, sessionId); } catch (_) {}
+          }
+          botEl.textContent = d.reply || "";
+          if (d.refused && safeUrl(d.contact_url)) {
+            botEl.appendChild(document.createElement("br"));
+            const a = document.createElement("a");
+            a.href = d.contact_url; a.target = "_blank"; a.rel = "noopener noreferrer";
+            a.style.color = accent; a.textContent = "Official contact page";
+            botEl.appendChild(a);
+          }
+        } catch (_) {
+          botEl.textContent = "Connection error.";
+        }
+      }
+
+      const chips = document.getElementById("chips");
+      ["What services do you offer?", "Are you hiring?", "How can I contact you?"].forEach((q) => {
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "chip"; b.textContent = q;
+        b.onclick = () => send(q);
+        chips.appendChild(b);
+      });
+
+      document.getElementById("form").onsubmit = (e) => { e.preventDefault(); send(input.value); };
+
+      fetch(`/v1/widget/config?bot_slug=${encodeURIComponent(slug)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((cfg) => {
+          if (!cfg) { addBubble("bot", "This assistant is currently unavailable."); return; }
+          accent = safeColor(cfg.primary_color);
+          document.getElementById("head").style.background = accent;
+          document.getElementById("send-btn").style.background = accent;
+          document.getElementById("bot-name").textContent = cfg.name;
+          document.title = cfg.name;
+          addBubble("bot", cfg.greeting);
+          if (safeUrl(cfg.public_contact_url)) {
+            const foot = document.getElementById("foot");
+            foot.appendChild(document.createTextNode(" "));
+            const a = document.createElement("a");
+            a.href = cfg.public_contact_url; a.target = "_blank"; a.rel = "noopener noreferrer";
+            a.style.color = accent; a.textContent = cfg.public_contact_text || "Contact Us";
+            foot.appendChild(a);
+          }
+        });
+    })();
+  </script>
+</body>
+</html>

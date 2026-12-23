@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Website Inquiry Bot — Admin</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; min-height: 100dvh; }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px 60px; }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 20px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    @media (max-width: 680px) { .grid { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 11.5px; color: #94a3b8; margin-bottom: 4px; }
+    input, textarea, select { width: 100%; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+    textarea { min-height: 70px; resize: vertical; }
+    button { background: #2563eb; color: #fff; border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 500; cursor: pointer; }
+    button.sec { background: #334155; }
+    button.danger { background: #dc2626; }
+    .list-item { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; margin-top: 8px; display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #1d4ed8; color: #fff; text-transform: uppercase; }
+    .badge.refused { background: #b91c1c; }
+    .badge.job { background: #0f766e; }
+    .badge.inquiry { background: #475569; }
+    pre { background: #0f172a; border: 1px solid #334155; padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; }
+    #msg { position: fixed; bottom: 16px; right: 16px; background: #2563eb; color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row" style="justify-content:space-between;">
+      <div>
+        <h1>Website Inquiry Bot — Admin</h1>
+        <div class="sub">Strictly for client, job-hunter, and general inquiry chatbots. Sensitive info is refused.</div>
+      </div>
+      <button id="logout-btn" class="sec hidden">Sign Out</button>
+    </div>
+
+    <div id="auth-card" class="card hidden">
+      <h2 id="auth-title" style="font-size:16px;margin-top:0;">Sign In</h2>
+      <div class="grid">
+        <div><label>Email</label><input id="auth-email" type="email" placeholder="owner@company.com" /></div>
+        <div><label>Password (min 10 chars)</label><input id="auth-pass" type="password" /></div>
+      </div>
+      <div class="row" style="margin-top:12px;">
+        <button id="auth-submit">Continue</button>
+      </div>
+    </div>
+
+    <div id="app" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div class="row">
+            <select id="bot-select" style="width:auto;min-width:200px;"></select>
+            <button id="new-bot-btn" class="sec">+ New Bot</button>
+          </div>
+          <div class="row">
+            <button id="rotate-key-btn" class="sec">Rotate Key</button>
+            <button id="delete-bot-btn" class="danger">Delete Bot</button>
+          </div>
+        </div>
+        <div id="key-reveal" class="hidden" style="margin-top:12px;">
+          <label>New Widget Key (shown once — save now)</label>
+          <pre id="key-reveal-val"></pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 style="font-size:15px;margin-top:0;">Bot Settings &amp; Allowed Domains</h2>
+        <div class="grid">
+          <div><label>Bot Name</label><input id="b-name" /></div>
+          <div><label>Company Name</label><input id="b-company" /></div>
+          <div><label>Official Contact Label</label><input id="b-contact-text" placeholder="Contact page" /></div>
+          <div><label>Official Contact URL (https://)</label><input id="b-contact-url" placeholder="https://yoursite.com/contact" /></div>
+          <div><label>Primary Color (hex)</label><input id="b-color" value="#2563eb" /></div>
+          <div><label>Allowed Origins (comma-separated, fail-closed)</label><input id="b-origins" placeholder="https://yoursite.com" /></div>
+          <div><label>Daily Message Limit</label><input id="b-limit" type="number" value="500" /></div>
+          <div><label>Transcript Retention (days)</label><input id="b-retention" type="number" value="30" /></div>
+        </div>
+        <div style="margin-top:10px;"><label>Greeting</label><input id="b-greeting" /></div>
+        <div style="margin-top:10px;"><label>Refusal Message (sensitive / off-topic)</label><textarea id="b-refusal"></textarea></div>
+        <div style="margin-top:10px;"><label>Fallback Message (no approved answer)</label><textarea id="b-fallback"></textarea></div>
+        <div class="row" style="margin-top:12px;">
+          <button id="save-bot-btn">Save Bot Settings</button>
+        </div>
+      </div>
+
+      <div class="card" id="embed-card">
+        <h2 style="font-size:15px;margin-top:0;">Embed Code &amp; Hosted Link</h2>
+        <label>1-line Website Embed</label>
+        <pre id="snip-script"></pre>
+        <label>Hosted Chat Link</label>
+        <pre id="snip-url"></pre>
+        <label>Iframe Embed</label>
+        <pre id="snip-iframe"></pre>
+      </div>
+
+      <div class="card">
+        <h2 style="font-size:15px;margin-top:0;">Approved Knowledge (Client / Job Hunter / Inquiry)</h2>
+        <div class="grid">
+          <div>
+            <label>Category</label>
+            <select id="k-cat">
+              <option value="client">Client (Services / Pricing / Process)</option>
+              <option value="job">Job Hunter (Roles / Hiring / Apply)</option>
+              <option value="inquiry">General Inquiry (Company / Hours / Contact)</option>
+            </select>
+          </div>
+          <div><label>Title</label><input id="k-title" placeholder="e.g. Web Development Services" /></div>
+        </div>
+        <div style="margin-top:8px;"><label>Approved Public Answer</label><textarea id="k-content" placeholder="Only put public, non-sensitive facts here."></textarea></div>
+        <div class="row" style="margin-top:10px;"><button id="k-add-btn">Add Approved Entry</button></div>
+        <div id="k-list" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <h2 style="font-size:15px;margin:0;">Recent Conversations</h2>
+          <button id="prune-btn" class="sec">Prune Expired</button>
+        </div>
+        <div id="c-list" style="margin-top:10px;"></div>
+      </div>
+    </div>
+  </div>
+  <div id="msg"></div>
+  <script>
+    let csrf = "";
+    let needsSetup = false;
+    let bots = [];
+    let activeBotId = null;
+
+    const toast = (t) => {
+      const el = document.getElementById("msg");
+      el.textContent = t; el.style.display = "block";
+      clearTimeout(toast._t); toast._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+    };
+
+    async function api(url, opts = {}) {
+      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      if (csrf && opts.method && opts.method !== "GET") headers["X-CSRF-Token"] = csrf;
+      const r = await fetch(url, Object.assign({}, opts, { headers }));
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+      return d;
+    }
+
+    async function boot() {
+      const st = await api("/admin/status");
+      needsSetup = st.needs_setup;
+      if (st.authenticated) {
+        csrf = st.csrf_token || "";
+        document.getElementById("auth-card").classList.add("hidden");
+        document.getElementById("app").classList.remove("hidden");
+        document.getElementById("logout-btn").classList.remove("hidden");
+        await loadBots();
+      } else {
+        document.getElementById("auth-title").textContent = needsSetup ? "Create Owner Account" : "Sign In";
+        document.getElementById("auth-card").classList.remove("hidden");
+        document.getElementById("app").classList.add("hidden");
+        document.getElementById("logout-btn").classList.add("hidden");
+      }
+    }
+
+    document.getElementById("auth-submit").onclick = async () => {
+      try {
+        const path = needsSetup ? "/admin/setup" : "/admin/login";
+        const d = await api(path, {
+          method: "POST",
+          body: JSON.stringify({
+            email: document.getElementById("auth-email").value.trim(),
+            password: document.getElementById("auth-pass").value,
+          }),
+        });
+        csrf = d.csrf_token || "";
+        document.getElementById("auth-pass").value = "";
+        await boot();
+      } catch (e) { toast(e.message); }
+    };
+
+    document.getElementById("logout-btn").onclick = async () => {
+      await api("/admin/logout", { method: "POST" });
+      csrf = "";
+      await boot();
+    };
+
+    function fillBot(b) {
+      document.getElementById("b-name").value = b ? b.name : "";
+      document.getElementById("b-company").value = b ? b.company_name : "";
+      document.getElementById("b-contact-text").value = b ? b.public_contact_text : "";
+      document.getElementById("b-contact-url").value = b ? b.public_contact_url : "";
+      document.getElementById("b-color").value = b ? b.primary_color : "#2563eb";
+      document.getElementById("b-origins").value = b ? (b.allowed_origins || []).join(", ") : "";
+      document.getElementById("b-limit").value = b ? b.daily_msg_limit : 500;
+      document.getElementById("b-retention").value = b ? b.retention_days : 30;
+      document.getElementById("b-greeting").value = b ? b.greeting : "";
+      document.getElementById("b-refusal").value = b ? b.refusal_message : "";
+      document.getElementById("b-fallback").value = b ? b.fallback_message : "";
+    }
+
+    async function loadBots() {
+      const d = await api("/admin/bots");
+      bots = d.bots || [];
+      const sel = document.getElementById("bot-select");
+      sel.innerHTML = "";
+      bots.forEach((b) => {
+        const o = document.createElement("option");
+        o.value = b.id; o.textContent = `${b.name} (${b.slug})`;
+        sel.appendChild(o);
+      });
+      if (!activeBotId || !bots.some((b) => b.id === activeBotId)) activeBotId = bots[0]?.id || null;
+      if (activeBotId) {
+        sel.value = activeBotId;
+        fillBot(bots.find((b) => b.id === activeBotId));
+        await Promise.all([loadSnippet(), loadKnowledge(), loadConversations()]);
+      } else {
+        fillBot(null);
+      }
+    }
+
+    document.getElementById("bot-select").onchange = async (e) => {
+      activeBotId = e.target.value;
+      document.getElementById("key-reveal").classList.add("hidden");
+      fillBot(bots.find((b) => b.id === activeBotId));
+      await Promise.all([loadSnippet(), loadKnowledge(), loadConversations()]);
+    };
+
+    document.getElementById("new-bot-btn").onclick = async () => {
+      const name = prompt("Bot name (e.g. Company Inquiry Bot):");
+      if (!name || !name.trim()) return;
+      try {
+        const d = await api("/admin/bots", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+        activeBotId = d.bot.id;
+        document.getElementById("key-reveal-val").textContent = d.bot.widget_key;
+        document.getElementById("key-reveal").classList.remove("hidden");
+        await loadBots();
+        toast("Bot created — copy key now");
+      } catch (e) { toast(e.message); }
+    };
+
+    document.getElementById("save-bot-btn").onclick = async () => {
+      if (!activeBotId) return toast("Create a bot first");
+      const origins = document.getElementById("b-origins").value.split(",").map((x) => x.trim()).filter(Boolean);
+      try {
+        await api(`/admin/bots/${encodeURIComponent(activeBotId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name: document.getElementById("b-name").value.trim(),
+            company_name: document.getElementById("b-company").value.trim(),
+            public_contact_text: document.getElementById("b-contact-text").value.trim(),
+            public_contact_url: document.getElementById("b-contact-url").value.trim(),
+            primary_color: document.getElementById("b-color").value.trim(),
+            allowed_origins: origins,
+            daily_msg_limit: parseInt(document.getElementById("b-limit").value, 10) || 500,
+            retention_days: parseInt(document.getElementById("b-retention").value, 10) || 30,
+            greeting: document.getElementById("b-greeting").value.trim(),
+            refusal_message: document.getElementById("b-refusal").value.trim(),
+            fallback_message: document.getElementById("b-fallback").value.trim(),
+          }),
+        });
+        toast("Saved");
+        await loadBots();
+      } catch (e) { toast(e.message); }
+    };
+
+    document.getElementById("rotate-key-btn").onclick = async () => {
+      if (!activeBotId || !confirm("Rotate widget key? The old key stops working immediately.")) return;
+      try {
+        const d = await api(`/admin/bots/${encodeURIComponent(activeBotId)}/rotate-key`, { method: "POST" });
+        document.getElementById("key-reveal-val").textContent = d.widget_key;
+        document.getElementById("key-reveal").classList.remove("hidden");
+        toast("Key rotated");
+        await loadSnippet();
+      } catch (e) { toast(e.message); }
+    };
+
+    document.getElementById("delete-bot-btn").onclick = async () => {
+      if (!activeBotId || !confirm("Delete this bot and ALL its knowledge and conversations?")) return;
+      await api(`/admin/bots/${encodeURIComponent(activeBotId)}`, { method: "DELETE" });
+      activeBotId = null;
+      await loadBots();
+      toast("Bot deleted");
+    };
+
+    async function loadSnippet() {
+      const d = await api(`/admin/bots/${encodeURIComponent(activeBotId)}/snippet`);
+      document.getElementById("snip-script").textContent = d.script_template;
+      document.getElementById("snip-url").textContent = d.hosted_url;
+      document.getElementById("snip-iframe").textContent = d.iframe;
+    }
+
+    async function loadKnowledge() {
+      const d = await api(`/admin/bots/${encodeURIComponent(activeBotId)}/knowledge`);
+      const list = document.getElementById("k-list");
+      list.innerHTML = "";
+      (d.items || []).forEach((it) => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+        const body = document.createElement("div");
+        const head = document.createElement("div");
+        const badge = document.createElement("span");
+        badge.className = `badge ${it.category}`;
+        badge.textContent = it.category;
+        const title = document.createElement("strong");
+        title.style.marginLeft = "8px";
+        title.textContent = it.title;
+        head.appendChild(badge); head.appendChild(title);
+        const text = document.createElement("div");
+        text.style.fontSize = "12.5px"; text.style.color = "#cbd5e1"; text.style.marginTop = "4px";
+        text.textContent = it.content;
+        body.appendChild(head); body.appendChild(text);
+        const del = document.createElement("button");
+        del.className = "danger"; del.textContent = "Delete";
+        del.onclick = async () => {
+          await api(`/admin/bots/${encodeURIComponent(activeBotId)}/knowledge/${encodeURIComponent(it.id)}`, { method: "DELETE" });
+          await loadKnowledge();
+        };
+        row.appendChild(body); row.appendChild(del);
+        list.appendChild(row);
+      });
+    }
+
+    document.getElementById("k-add-btn").onclick = async () => {
+      if (!activeBotId) return toast("Create a bot first");
+      try {
+        await api(`/admin/bots/${encodeURIComponent(activeBotId)}/knowledge`, {
+          method: "POST",
+          body: JSON.stringify({
+            category: document.getElementById("k-cat").value,
+            title: document.getElementById("k-title").value.trim(),
+            content: document.getElementById("k-content").value.trim(),
+            approved: true,
+          }),
+        });
+        document.getElementById("k-title").value = "";
+        document.getElementById("k-content").value = "";
+        await loadKnowledge();
+        toast("Knowledge added");
+      } catch (e) { toast(e.message); }
+    };
+
+    async function loadConversations() {
+      const d = await api(`/admin/bots/${encodeURIComponent(activeBotId)}/conversations`);
+      const list = document.getElementById("c-list");
+      list.innerHTML = "";
+      (d.conversations || []).forEach((c) => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+        const body = document.createElement("div");
+        body.style.flex = "1";
+        const badge = document.createElement("span");
+        badge.className = `badge ${c.intent_tag}`;
+        badge.textContent = c.intent_tag;
+        body.appendChild(badge);
+        (c.messages || []).forEach((m) => {
+          const line = document.createElement("div");
+          line.style.fontSize = "12px"; line.style.marginTop = "4px";
+          line.style.color = m.refused ? "#fca5a5" : "#cbd5e1";
+          line.textContent = `${m.role === "user" ? "Visitor" : "Bot"}: ${m.content}`;
+          body.appendChild(line);
+        });
+        const del = document.createElement("button");
+        del.className = "danger"; del.textContent = "Delete";
+        del.onclick = async () => {
+          await api(`/admin/bots/${encodeURIComponent(activeBotId)}/conversations/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+          await loadConversations();
+        };
+        row.appendChild(body); row.appendChild(del);
+        list.appendChild(row);
+      });
+    }
+
+    document.getElementById("prune-btn").onclick = async () => {
+      const d = await api("/admin/maintenance/prune", { method: "POST" });
+      toast(`Pruned ${d.removed} expired conversation(s)`);
+      if (activeBotId) await loadConversations();
+    };
+
+    boot();
+  </script>
+</body>
+</html>
