@@ -109,6 +109,8 @@ class TestSQLiteStorageAndMigration(unittest.TestCase):
 
         inst = LocalDoremonMaster(db_path=self.db_path)
         sid = inst.get_active_session("u_hist")
+        # Pin a model: auto-routing finds none on a machine with no provider keys or Ollama (CI).
+        inst._get_user_state("u_hist")["model"] = "fake-model"
 
         with patch.object(inst.provider_manager, "get_provider", return_value=FakeProvider()), \
              patch("app.core.agent.embed_or_none", return_value=None), \

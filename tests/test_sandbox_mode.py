@@ -279,7 +279,9 @@ class TestModelRouterUpgrades(unittest.TestCase):
 
     def test_models_status_exposes_recommended_by_task(self):
         client = TestClient(main_mod.app)
-        r = client.get("/models/status")
+        # Stub a model: CI has no provider keys or Ollama, so none would be listed.
+        with patch.object(main_mod.bot, "get_model_statuses", return_value=[{"model_id": "fake-model"}]):
+            r = client.get("/models/status")
         self.assertEqual(r.status_code, 200)
         data = r.json()
         self.assertIn("recommended_by_task", data)
