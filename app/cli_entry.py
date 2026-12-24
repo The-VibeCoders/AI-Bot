@@ -104,7 +104,7 @@ def cmd_setup(args) -> int:
     print("  doremon doctor   # verify environment & installed packages")
     print("  doremon start    # start web UI (http://127.0.0.1:8000)")
     if "website_bot" in modules:
-        print("  open http://127.0.0.1:8000/portal for the Website Bot wizard")
+        print("  use standalone website_bot/ for website inquiry chatbots (http://127.0.0.1:8100/admin)")
     return 0
 
 
