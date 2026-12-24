@@ -258,11 +258,6 @@ class TestProductionRoutes(unittest.TestCase):
             self.assertEqual(self.client.get("/pdfs").status_code, 403)
 
     def test_widget_js_and_ui_elements(self):
-        wjs = self.client.get("/static/widget.js")
-        self.assertEqual(wjs.status_code, 200)
-        self.assertIn("doremon-widget-host", wjs.text)
-        self.assertIn("safeColor", wjs.text)
-
         index_resp = self.client.get("/")
         self.assertEqual(index_resp.status_code, 200)
         html = index_resp.text
@@ -271,10 +266,8 @@ class TestProductionRoutes(unittest.TestCase):
         for token in (
             'id="health-dot"', 'id="memory-modal"', 'id="library-modal"',
             'id="settings-modal"', 'id="pdf-gen-modal"', 'id="budget-modal"',
-            'id="set-tab-bots"', 'id="bots-list"', 'id="bots-keys-list"',
-            'id="bot-embed-snippet"', 'id="byok-save-btn"', 'id="byok-providers-list"',
-            'id="bot-doc-file-input"', 'id="thread-search-input"',
-            'id="reset-cooldowns-btn"', "App.js?v=26",
+            'id="thread-search-input"', 'id="reset-cooldowns-btn"',
+            "purify.min.js", "App.js?v=29",
         ):
             pos = html.find(token)
             self.assertGreater(pos, -1, f"Missing {token}")

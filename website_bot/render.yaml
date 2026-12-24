@@ -1,0 +1,37 @@
+# Standalone Render deployment blueprint for website_bot/
+# In Render Dashboard: New -> Web Service -> Connect Repo ->
+#   Root Directory: website_bot
+#   Runtime: Docker
+#   Health Check Path: /health
+#
+# Note: On Render's free plan, the filesystem resets on redeploy/restart.
+# For persistent SQLite storage across redeploys, upgrade to Starter plan
+# and uncomment the `disk` block below.
+
+services:
+  - type: web
+    name: website-inquiry-bot
+    runtime: docker
+    plan: free
+    rootDir: website_bot
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: WEBSITE_BOT_AUTH_REQUIRED
+        value: "true"
+      - key: WEBSITE_BOT_COOKIE_SECURE
+        value: "true"
+      - key: WEBSITE_BOT_DATA_DIR
+        value: /srv/data
+      - key: WEBSITE_BOT_LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: WEBSITE_BOT_LLM_MODEL
+        value: llama-3.1-8b-instant
+      - key: WEBSITE_BOT_LLM_API_KEY
+        sync: false # Set this in Render Dashboard
+      - key: WEBSITE_BOT_IP_SALT
+        generateValue: true
+    # disk:
+    #   name: website-bot-data
+    #   mountPath: /srv/data
+    #   sizeGB: 1

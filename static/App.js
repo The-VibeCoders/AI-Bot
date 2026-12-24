@@ -333,10 +333,10 @@ async function refreshProjects() {
       const pPath = (p.path || '').toLowerCase().replace(/\\/g, '/');
       const isActive = currentDir && pPath === currentDir;
       return `
-      <div class="project-item ${isActive ? 'project-active' : ''}" data-id="${p.id}" data-path="${p.path}" title="${p.path}">
+      <div class="project-item ${isActive ? 'project-active' : ''}" data-id="${escapeHtml(p.id)}" data-path="${escapeHtml(p.path)}" title="${escapeHtml(p.path)}">
         <span class="project-icon">${isActive ? '📂' : '📁'}</span>
-        <span class="project-name">${p.name}</span>
-        <span class="project-date">${new Date(p.timestamp * 1000).toLocaleDateString()}</span>
+        <span class="project-name">${escapeHtml(p.name)}</span>
+        <span class="project-date">${escapeHtml(new Date(p.timestamp * 1000).toLocaleDateString())}</span>
         <button class="project-delete" title="Remove from recent">✕</button>
       </div>`;
     }).join('');
@@ -373,6 +373,12 @@ async function refreshProjects() {
 }
 
 // ── Functions ────────────────────────────────────────────────────
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
 function showToast(msg) {
   toast.textContent = msg;
   toast.classList.add('show');
@@ -403,7 +409,7 @@ function renderPendingAttachments() {
     if (info.file_size_display) meta.push(info.file_size_display);
     const metaStr = meta.length ? ` (${meta.join(', ')})` : '';
     chip.innerHTML = `
-      <span>📄 ${att.displayName || att.filename}${metaStr}</span>
+      <span>📄 ${escapeHtml((att.displayName || att.filename) + metaStr)}</span>
       <span style="cursor:pointer;color:var(--danger);font-weight:bold;" onclick="removePendingAttachment(${idx})">&times;</span>
     `;
     container.appendChild(chip);
@@ -589,6 +595,19 @@ async function refreshStats() {
   } catch(e) {}
 }
 
+function reattachMediaNodes(bubble) {
+  if (bubble && Array.isArray(bubble._mediaNodes) && bubble._mediaNodes.length > 0) {
+    bubble._mediaNodes.forEach(node => bubble.appendChild(node));
+  }
+}
+
+function appendStreamedMedia(bubble, node) {
+  if (!bubble) return;
+  if (!Array.isArray(bubble._mediaNodes)) bubble._mediaNodes = [];
+  bubble._mediaNodes.push(node);
+  bubble.appendChild(node);
+}
+
 // ── Markdown Rendering ──────────────────────────────────────
 function renderMarkdown(bubble) {
   const raw = bubble.getAttribute('data-raw') || bubble.textContent;
@@ -596,9 +615,12 @@ function renderMarkdown(bubble) {
 
   let html;
   try {
-    html = marked.parse(raw, { breaks: true, gfm: true });
+    const parsed = marked.parse(raw, { breaks: true, gfm: true });
+    html = (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function')
+      ? window.DOMPurify.sanitize(parsed)
+      : `<p>${escapeHtml(raw).replace(/\n/g, '<br/>')}</p>`;
   } catch(e) {
-    html = `<p>${raw.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
+    html = `<p>${escapeHtml(raw)}</p>`;
   }
 
   bubble.innerHTML = html;
@@ -637,6 +659,7 @@ function renderMarkdown(bubble) {
     block.parentNode.replaceChild(wrapper, block);
   });
 
+  reattachMediaNodes(bubble);
   try { hljs.highlightAll(); } catch(e) {}
   chatWindow.scrollTop = chatWindow.scrollHeight;
 }
@@ -664,8 +687,8 @@ function renderFilePreviewCard(att) {
   if (fileType === 'pdf' || fileName.toLowerCase().endsWith('.pdf')) {
     icon = '📄';
     openLabel = 'Open PDF';
-    if (thumbUrl) {
-      iconHtml = `<img class="pdf-thumb" src="${thumbUrl}" alt="PDF preview" loading="lazy"/>`;
+    if (thumbUrl && (thumbUrl.startsWith('/') || thumbUrl.startsWith('https://'))) {
+      iconHtml = `<img class="pdf-thumb" src="${escapeHtml(thumbUrl)}" alt="PDF preview" loading="lazy"/>`;
     } else {
       iconHtml = `<div class="pdf-thumb pdf-thumb-placeholder">📄</div>`;
     }
@@ -675,7 +698,7 @@ function renderFilePreviewCard(att) {
     icon = '🖼️';
     openLabel = 'View Image';
     if (thumbUrl && thumbUrl.startsWith('/uploads/')) {
-      iconHtml = `<img class="pdf-thumb" src="${thumbUrl}" alt="Image preview" style="object-fit:cover;" loading="lazy"/>`;
+      iconHtml = `<img class="pdf-thumb" src="${escapeHtml(thumbUrl)}" alt="Image preview" style="object-fit:cover;" loading="lazy"/>`;
     } else {
       iconHtml = `<div class="pdf-thumb pdf-thumb-placeholder">🖼️</div>`;
     }
@@ -690,14 +713,15 @@ function renderFilePreviewCard(att) {
     metaParts.push('File');
   }
 
+  const safeHref = `/uploads/${encodeURIComponent(fileName)}`;
   card.innerHTML = `
     ${iconHtml}
     <div class="pdf-card-body">
-      <div class="pdf-card-name">${displayName}</div>
+      <div class="pdf-card-name">${escapeHtml(displayName)}</div>
       <div class="pdf-card-meta">
-        <span>${metaParts.join(' · ')}</span>
+        <span>${escapeHtml(metaParts.join(' · '))}</span>
       </div>
-      <a href="/uploads/${fileName}" target="_blank" class="pdf-open-btn" title="${openLabel}">📂 ${openLabel}</a>
+      <a href="${safeHref}" target="_blank" rel="noopener noreferrer" class="pdf-open-btn" title="${escapeHtml(openLabel)}">📂 ${escapeHtml(openLabel)}</a>
     </div>
   `;
   return card;
@@ -738,22 +762,6 @@ function addAttachmentMessage(att) {
   bubble.className = 'msg user attachment';
   const card = renderFilePreviewCard(att);
   bubble.appendChild(card);
-  chatWindow.appendChild(bubble);
-  chatWindow.scrollTop = chatWindow.scrollHeight;
-}
-
-function addAttachmentMessage(att) {
-  const bubble = document.createElement('div');
-  bubble.className = 'msg user attachment';
-  const fileName = att.filename || att;
-  const displayName = att.displayName || fileName;
-  bubble.innerHTML = `
-    <div class="attachment-container">
-      <span class="attachment-icon">📄</span>
-      <a href="/uploads/${fileName}" target="_blank" class="attachment-name" style="color:var(--accent); text-decoration:none;">${displayName}</a>
-      <span class="attachment-status">Uploaded</span>
-    </div>
-  `;
   chatWindow.appendChild(bubble);
   chatWindow.scrollTop = chatWindow.scrollHeight;
 }
@@ -815,6 +823,7 @@ async function sendMessage() {
           botBubble.setAttribute('data-raw', raw);
           const cleanDisplay = raw.replace(/```tool_call[\s\S]*?```/gi, '').replace(/\[\[TOOL_CALL:[\s\S]*?\]\]/g, '').trim();
           botBubble.textContent = cleanDisplay;
+          reattachMediaNodes(botBubble);
         } else if (d.type === 'model_status' && d.model) {
           showToast(`Model: ${d.model} (${d.reason || 'auto'})`);
           if (activeModelLabel && d.reason && d.reason.startsWith('failover')) {
@@ -832,7 +841,7 @@ async function sendMessage() {
           img.style.maxWidth = '100%';
           img.style.borderRadius = '8px';
           img.style.marginTop = '12px';
-          botBubble.appendChild(img);
+          appendStreamedMedia(botBubble, img);
         } else if (d.type === 'pdf' && d.filename) {
           const card = document.createElement('div');
           card.className = 'pdf-preview-card';
@@ -856,7 +865,7 @@ async function sendMessage() {
           body.appendChild(link);
           card.appendChild(icon);
           card.appendChild(body);
-          botBubble.appendChild(card);
+          appendStreamedMedia(botBubble, card);
         } else if (d.type === 'approval') {
           showApprovalDialog(d.req_id, d.tool, d.args);
         } else if (d.type === 'approval_result') {
@@ -937,6 +946,7 @@ async function sendMessage() {
     activeBotBubble = null;
     botBubble.classList.remove('streaming');
     botBubble.textContent = 'Error: ' + e.message;
+    reattachMediaNodes(botBubble);
     refreshSessions();
   }
 }
@@ -1134,7 +1144,7 @@ function createLoadingSpinner(text) {
   el.className = 'gen-loading';
   el.innerHTML = `
     <div class="gen-spinner"><div class="spinner-ring"></div></div>
-    <div class="gen-status">${text}</div>
+    <div class="gen-status">${escapeHtml(text)}</div>
   `;
   return el;
 }
@@ -1343,7 +1353,6 @@ const settingsModal = document.getElementById('settings-modal');
 const setTabs = {
   models: [document.getElementById('set-tab-models'), document.getElementById('set-panel-models')],
   providers: [document.getElementById('set-tab-providers'), document.getElementById('set-panel-providers')],
-  bots: [document.getElementById('set-tab-bots'), document.getElementById('set-panel-bots')],
   system: [document.getElementById('set-tab-system'), document.getElementById('set-panel-system')],
 };
 
@@ -1354,7 +1363,6 @@ function switchSettingsTab(tab) {
   });
   if (tab === 'models') loadAndShowModels();
   if (tab === 'providers') refreshProvidersList();
-  if (tab === 'bots') loadBotsTab();
   if (tab === 'system') loadSystemStatusPanel();
 }
 
@@ -1750,319 +1758,6 @@ document.getElementById('budget-save-btn')?.addEventListener('click', async () =
   }
 });
 
-// ── Bots & Widget Management Tab (Settings → Bots) ───────────────
-let activeBotsTenantId = null;
-
-async function loadBotsTab() {
-  const emptyEl = document.getElementById('bots-tenant-empty');
-  const wsEl = document.getElementById('bots-workspace');
-  const select = document.getElementById('bots-tenant-select');
-  const label = document.getElementById('bots-tenant-label');
-  const embedBox = document.getElementById('bot-embed-box');
-  if (embedBox) embedBox.style.display = 'none';
-  try {
-    const data = await apiFetch('/v1/tenants');
-    const tenants = data.tenants || [];
-    if (!tenants.length) {
-      emptyEl.style.display = 'block';
-      wsEl.style.display = 'none';
-      return;
-    }
-    emptyEl.style.display = 'none';
-    wsEl.style.display = 'block';
-    select.innerHTML = '';
-    tenants.forEach(t => {
-      const opt = document.createElement('option');
-      opt.value = t.id;
-      opt.textContent = t.name;
-      select.appendChild(opt);
-    });
-    if (!activeBotsTenantId || !tenants.some(t => t.id === activeBotsTenantId)) {
-      activeBotsTenantId = tenants[0].id;
-    }
-    select.value = activeBotsTenantId;
-    const currentTenant = tenants.find(t => t.id === activeBotsTenantId);
-    label.textContent = currentTenant ? `${currentTenant.name} (${currentTenant.plan})` : activeBotsTenantId;
-    await Promise.all([
-      loadBotsList(activeBotsTenantId),
-      loadTenantKeysList(activeBotsTenantId),
-      loadByokProvidersList(activeBotsTenantId),
-    ]);
-  } catch (e) {
-    emptyEl.style.display = 'block';
-    wsEl.style.display = 'none';
-    showToast('Bots API unavailable: ' + e.message);
-  }
-}
-
-document.getElementById('bots-tenant-select')?.addEventListener('change', (e) => {
-  activeBotsTenantId = e.target.value;
-  loadBotsTab();
-});
-
-document.getElementById('tenant-create-btn')?.addEventListener('click', async () => {
-  const name = document.getElementById('tenant-name-input').value.trim();
-  if (!name) { showToast('Tenant name required'); return; }
-  const originsRaw = document.getElementById('tenant-origins-input').value.trim();
-  const allowed_origins = originsRaw ? originsRaw.split(',').map(x => x.trim()).filter(Boolean) : [];
-  try {
-    const data = await apiFetch('/v1/tenants', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, allowed_origins, allowed_modules: ['chat', 'rag'] }),
-    });
-    activeBotsTenantId = data.tenant.id;
-    showToast(`Created tenant "${name}"`);
-    loadBotsTab();
-  } catch (e) {
-    showToast('Create tenant failed: ' + e.message);
-  }
-});
-
-async function loadBotsList(tenantId) {
-  const list = document.getElementById('bots-list');
-  if (!list) return;
-  list.innerHTML = '<div class="empty-note">Loading bots...</div>';
-  try {
-    const data = await apiFetch(`/v1/bots?tenant_id=${encodeURIComponent(tenantId)}`);
-    const bots = data.bots || [];
-    list.innerHTML = '';
-    if (!bots.length) {
-      list.innerHTML = '<div class="empty-note">No bots yet. Open "+ New Bot" below.</div>';
-      return;
-    }
-    for (const b of bots) {
-      let usedTokens = 0;
-      try {
-        const usage = await apiFetch(`/v1/bots/${encodeURIComponent(b.id)}/usage?tenant_id=${encodeURIComponent(tenantId)}`);
-        usedTokens = usage?.totals?.chat_tokens || 0;
-      } catch (_) {}
-
-      const card = document.createElement('div');
-      card.className = 'list-card';
-      card.style.cursor = 'default';
-      const info = document.createElement('div');
-      info.style.flex = '1';
-      info.style.minWidth = '0';
-      const title = document.createElement('div');
-      title.style.fontWeight = '500';
-      title.textContent = b.name;
-      const meta = document.createElement('div');
-      meta.className = 'model-size';
-      meta.textContent = `${b.model} · ${formatTokenCount(usedTokens)} tokens${b.strict_rag ? ' · strict RAG' : ''}`;
-      info.appendChild(title);
-      info.appendChild(meta);
-      card.appendChild(info);
-
-      const docBtn = document.createElement('button');
-      docBtn.type = 'button';
-      docBtn.className = 'btn sm';
-      docBtn.textContent = 'Upload Doc';
-      docBtn.title = 'Upload PDF/TXT/MD for strict tenant RAG';
-      docBtn.onclick = () => {
-        const inp = document.getElementById('bot-doc-file-input');
-        inp.value = '';
-        inp.onchange = async () => {
-          const f = inp.files && inp.files[0];
-          if (!f) return;
-          const fd = new FormData();
-          fd.append('file', f);
-          try {
-            const resp = await fetch(`/v1/bots/${encodeURIComponent(b.id)}/documents?tenant_id=${encodeURIComponent(tenantId)}`, {
-              method: 'POST',
-              body: fd,
-            });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data.detail || 'Upload failed');
-            showToast(`Indexed ${data.document.original_name} (${data.document.chars} chars)`);
-          } catch (err) {
-            showToast('Doc upload failed: ' + err.message);
-          }
-        };
-        inp.click();
-      };
-      card.appendChild(docBtn);
-
-      const genBtn = document.createElement('button');
-      genBtn.type = 'button';
-      genBtn.className = 'btn sm';
-      genBtn.textContent = 'New Widget Key';
-      genBtn.onclick = async () => {
-        try {
-          const res = await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/keys`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ key_type: 'widget', name: `${b.name} widget`, bot_id: b.id }),
-          });
-          const key = res.key.api_key;
-          const snippet = `<script src="${window.location.origin}/static/widget.js" data-key="${key}"></script>`;
-          document.getElementById('bot-embed-snippet').textContent = snippet;
-          document.getElementById('bot-embed-box').style.display = 'block';
-          showToast('Widget key generated — copy snippet now');
-          loadTenantKeysList(tenantId);
-        } catch (err) {
-          showToast('Key error: ' + err.message);
-        }
-      };
-      card.appendChild(genBtn);
-      list.appendChild(card);
-    }
-  } catch (_) {
-    list.innerHTML = '<div class="empty-note">Failed to load bots.</div>';
-  }
-}
-
-document.getElementById('bot-embed-copy-btn')?.addEventListener('click', async () => {
-  const txt = document.getElementById('bot-embed-snippet').textContent || '';
-  if (!txt) return;
-  try {
-    await navigator.clipboard.writeText(txt);
-    showToast('Embed snippet copied');
-  } catch (_) {
-    showToast('Copy manually from the box');
-  }
-});
-
-document.getElementById('bot-create-btn')?.addEventListener('click', async () => {
-  if (!activeBotsTenantId) return;
-  const name = document.getElementById('bot-name-input').value.trim();
-  if (!name) { showToast('Bot name required'); return; }
-  const model = document.getElementById('bot-model-input').value.trim() || 'auto';
-  const primary_color = document.getElementById('bot-color-input').value.trim() || '#e0a458';
-  const greeting = document.getElementById('bot-greeting-input').value.trim() || 'Hi! How can I help you today?';
-  const strict_rag = document.getElementById('bot-strict-rag-input').checked;
-  try {
-    await apiFetch('/v1/bots', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tenant_id: activeBotsTenantId, name, model, primary_color, greeting, strict_rag }),
-    });
-    document.getElementById('bot-name-input').value = '';
-    showToast(`Created bot "${name}"`);
-    loadBotsList(activeBotsTenantId);
-  } catch (e) {
-    showToast('Create bot failed: ' + e.message);
-  }
-});
-
-async function loadTenantKeysList(tenantId) {
-  const list = document.getElementById('bots-keys-list');
-  if (!list) return;
-  try {
-    const data = await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/keys`);
-    const keys = data.keys || [];
-    list.innerHTML = '';
-    if (!keys.length) {
-      list.innerHTML = '<div class="empty-note" style="padding:10px;">No keys created yet.</div>';
-      return;
-    }
-    keys.forEach(k => {
-      const card = document.createElement('div');
-      card.className = 'list-card';
-      card.style.cursor = 'default';
-      const info = document.createElement('div');
-      info.style.flex = '1';
-      info.style.minWidth = '0';
-      const title = document.createElement('div');
-      title.style.fontFamily = 'var(--font-mono)';
-      title.style.fontSize = '11.5px';
-      title.textContent = `${k.key_prefix}… (${k.key_type})`;
-      const meta = document.createElement('div');
-      meta.className = 'model-size';
-      meta.textContent = `${k.name || 'unnamed'}${k.revoked ? ' · revoked' : ''}`;
-      info.appendChild(title);
-      info.appendChild(meta);
-      card.appendChild(info);
-
-      if (!k.revoked) {
-        const revBtn = document.createElement('button');
-        revBtn.type = 'button';
-        revBtn.className = 'remove-provider-btn';
-        revBtn.textContent = 'Revoke';
-        revBtn.onclick = async () => {
-          if (!confirm(`Revoke key "${k.key_prefix}…"?`)) return;
-          try {
-            await apiFetch(`/v1/keys/${encodeURIComponent(k.id)}`, { method: 'DELETE' });
-            showToast('Key revoked');
-            loadTenantKeysList(tenantId);
-          } catch (err) {
-            showToast('Revoke failed: ' + err.message);
-          }
-        };
-        card.appendChild(revBtn);
-      }
-      list.appendChild(card);
-    });
-  } catch (_) {
-    list.innerHTML = '<div class="empty-note" style="padding:10px;">Failed to load keys.</div>';
-  }
-}
-
-async function loadByokProvidersList(tenantId) {
-  const list = document.getElementById('byok-providers-list');
-  if (!list) return;
-  try {
-    const data = await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/providers`);
-    const items = data.providers || [];
-    list.innerHTML = '';
-    if (!items.length) {
-      list.innerHTML = '<div class="empty-note" style="padding:6px;">No BYOK keys — bots use global server keys.</div>';
-      return;
-    }
-    items.forEach(p => {
-      const row = document.createElement('div');
-      row.className = 'list-card';
-      row.style.cursor = 'default';
-      const info = document.createElement('div');
-      info.style.flex = '1';
-      info.textContent = `${p.provider_name} (${p.provider_type})`;
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.className = 'remove-provider-btn';
-      del.textContent = 'Remove';
-      del.onclick = async () => {
-        if (!confirm(`Remove BYOK key for "${p.provider_name}"?`)) return;
-        try {
-          await apiFetch(`/v1/tenants/${encodeURIComponent(tenantId)}/providers/${encodeURIComponent(p.provider_name)}`, { method: 'DELETE' });
-          showToast(`Removed BYOK key for ${p.provider_name}`);
-          loadByokProvidersList(tenantId);
-        } catch (err) {
-          showToast('Remove failed: ' + err.message);
-        }
-      };
-      row.appendChild(info);
-      row.appendChild(del);
-      list.appendChild(row);
-    });
-  } catch (_) {
-    list.innerHTML = '<div class="empty-note" style="padding:6px;">Failed to load BYOK keys.</div>';
-  }
-}
-
-document.getElementById('byok-save-btn')?.addEventListener('click', async () => {
-  if (!activeBotsTenantId) return;
-  const provider_name = document.getElementById('byok-provider-name').value.trim();
-  const provider_type = document.getElementById('byok-provider-type').value;
-  const base_url = document.getElementById('byok-base-url').value.trim() || null;
-  const api_key = document.getElementById('byok-api-key').value.trim();
-  if (!provider_name || !api_key) {
-    showToast('Provider name and API key required');
-    return;
-  }
-  try {
-    await apiFetch(`/v1/tenants/${encodeURIComponent(activeBotsTenantId)}/providers`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider_name, provider_type, base_url, api_key }),
-    });
-    document.getElementById('byok-api-key').value = '';
-    showToast(`Saved encrypted BYOK key for ${provider_name}`);
-    loadByokProvidersList(activeBotsTenantId);
-  } catch (e) {
-    showToast('BYOK save failed: ' + e.message);
-  }
-});
-
 // ── Add Provider Modal ─────────────────────────────────────────
 
 const PROVIDER_PRESETS = {
@@ -2371,7 +2066,6 @@ function applyModuleVisibility(enabledList, sandboxFlag) {
   showIf('lib-tab-images', 'images');
   showIf('pdf-gen-menu-btn', 'pdf_gen');
   showIf('lib-tab-pdfs', 'pdf_gen');
-  showIf('set-tab-bots', 'website_bot');
   const sbxPill = document.getElementById('sandbox-pill');
   if (sbxPill) sbxPill.style.display = isSandboxMode ? 'inline-flex' : 'none';
   const pgLink = document.getElementById('playground-link');
@@ -2646,7 +2340,7 @@ document.getElementById('pdf-gen-submit')?.addEventListener('click', async () =>
   }
   const r = await fetch('/pdf/generate', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Client-ID': getClientId() },
     body: JSON.stringify({ title, content, filename }),
   });
   const data = await r.json();
@@ -2659,12 +2353,12 @@ document.getElementById('pdf-gen-submit')?.addEventListener('click', async () =>
     card.style.marginTop = '10px';
     const link = document.createElement('a');
     link.className = 'pdf-open-btn';
-    link.href = data.url;
+    link.href = isSandboxMode ? `${data.url}?client_id=${encodeURIComponent(getClientId())}` : data.url;
     link.target = '_blank';
     link.rel = 'noopener';
     link.textContent = 'Download PDF';
     card.appendChild(link);
-    bubble.appendChild(card);
+    appendStreamedMedia(bubble, card);
     showToast('PDF generated');
   } else {
     showToast(data.message || data.detail || 'PDF generation failed');

@@ -22,8 +22,8 @@ MODULE_CATALOG: dict[str, dict] = {
         "required": True,
     },
     "website_bot": {
-        "label": "Website Bot, Crawler & /portal",
-        "description": "Multi-tenant API, BYOK encrypted keys, Shadow DOM widget.js, same-domain crawler",
+        "label": "Website Bot API (legacy)",
+        "description": "Legacy multi-tenant API routes (standalone service lives in website_bot/)",
         "extra": "crawler",
         "imports": ["bs4", "requests"],
         "requires_gpu": False,

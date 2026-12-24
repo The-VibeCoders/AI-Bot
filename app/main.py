@@ -5,7 +5,7 @@ import tempfile
 import shutil
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse, JSONResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -78,23 +78,6 @@ async def widget_cors_middleware(request: Request, call_next):
         return response
     return await call_next(request)
 
-def _website_bot_only() -> bool:
-    """True when the deployment ships just the Website Bot (plus its chat core and RAG)."""
-    return get_enabled_modules() - {"chat", "rag"} == {"website_bot"}
-
-
-@app.middleware("http")
-async def website_bot_only_middleware(request: Request, call_next):
-    path = request.url.path
-    if (
-        _website_bot_only()
-        and path not in ("/", "/portal", "/ready", "/health")
-        and not path.startswith(("/static/", "/v1/"))
-    ):
-        return JSONResponse({"detail": "Not Found"}, status_code=404)
-    return await call_next(request)
-
-
 bot = LocalDoremonMaster()
 tenancy = TenancyStore()
 rate_limiter = RateLimiter()
@@ -109,17 +92,8 @@ app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), na
 
 @app.get("/")
 def index():
-    page = "portal.html" if _website_bot_only() else "index.html"
     return FileResponse(
-        os.path.join(BASE_DIR, "static", page),
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-@app.get("/portal", dependencies=[Depends(require_module("website_bot"))])
-def portal():
-    return FileResponse(
-        os.path.join(BASE_DIR, "static", "portal.html"),
+        os.path.join(BASE_DIR, "static", "index.html"),
         headers={"Cache-Control": "no-store"},
     )
 
@@ -372,8 +346,12 @@ def add_provider(req: ProviderAddRequest, request: Request):
     supported = ("openai", "anthropic", "openai_compatible", "gemini", "mistral", "cohere")
     if req.type not in supported:
         raise HTTPException(status_code=400, detail=f"Unsupported provider type '{req.type}'. Supported: {', '.join(supported)}")
-    if req.type == "openai_compatible" and not (req.base_url and req.base_url.strip()):
-        raise HTTPException(status_code=400, detail="Base URL is required for openai_compatible providers")
+    if req.type == "openai_compatible":
+        if not (req.base_url and req.base_url.strip()):
+            raise HTTPException(status_code=400, detail="Base URL is required for openai_compatible providers")
+        from app.services.scraper_service import _is_safe_url
+        if not _is_safe_url(req.base_url.strip()):
+            raise HTTPException(status_code=400, detail="Base URL blocked by SSRF policy (public http/https URLs only)")
     if not (req.api_key and req.api_key.strip()):
         raise HTTPException(status_code=400, detail="API key is required")
     bot.provider_manager.save_provider(name, req.type, req.api_key.strip(), req.base_url.strip() if req.base_url else None)
@@ -1124,16 +1102,6 @@ class BotUpdateRequest(BaseModel):
     max_reply_sentences: int | None = None
 
 
-class CrawlRequest(BaseModel):
-    tenant_id: str | None = None
-    start_url: str
-    max_pages: int = 25
-    include_paths: list[str] = []
-    exclude_paths: list[str] = []
-    respect_robots: bool = True
-    sync: bool = False
-
-
 class WidgetChatRequest(BaseModel):
     message: str
     session_id: str | None = None
@@ -1405,111 +1373,24 @@ def _bot_pages_dir(tenant_id: str, bot_id: str) -> str:
     return resolve_within(UPLOADS_DIR, os.path.join(_bot_docs_dir(tenant_id, bot_id), "pages"))
 
 
-def _execute_crawl_job(job_id: str, tenant_id: str, bot_id: str, req: CrawlRequest):
-    from app.services.crawler_service import crawl_website
-    tenancy.update_crawl_job(job_id, status="running")
-    pages_dir = _bot_pages_dir(tenant_id, bot_id)
-    existing_hashes = tenancy.get_bot_page_hashes(tenant_id, bot_id)
-    scoped_user = f"{tenant_id}__{bot_id}"
-
-    try:
-        def _progress(found: int, indexed: int, skipped: int):
-            tenancy.update_crawl_job(
-                job_id,
-                pages_found=found,
-                pages_indexed=indexed,
-                pages_skipped=skipped,
-            )
-
-        res = crawl_website(
-            start_url=req.start_url,
-            pages_dir=pages_dir,
-            max_pages=req.max_pages,
-            include_paths=req.include_paths,
-            exclude_paths=req.exclude_paths,
-            existing_hashes=existing_hashes,
-            respect_robots=req.respect_robots,
-            on_progress=_progress,
-        )
-        for pg in res["pages"]:
-            tenancy.upsert_bot_page(
-                tenant_id=tenant_id,
-                bot_id=bot_id,
-                url=pg["url"],
-                title=pg["title"],
-                filename=pg["filename"],
-                content_hash=pg["content_hash"],
-                chars=pg["chars"],
-            )
-            if is_module_enabled("rag"):
-                try:
-                    from app.utils.compat import embed_or_none
-                    text = pg["text"]
-                    for idx in range(0, min(len(text), 20000), 900):
-                        chunk = text[idx:idx + 1000]
-                        vec = embed_or_none(chunk)
-                        if vec:
-                            bot.db.remember(
-                                role="system_document",
-                                content=f"[{pg['title']} | {pg['url']}]\n{chunk}",
-                                user_id=scoped_user,
-                                session_id=f"crawl_{bot_id}",
-                                precomputed_vector=vec,
-                            )
-                except Exception as e:
-                    logger.warning("Crawl vector indexing skipped for %s: %s", pg["url"], e)
-
-        tenancy.update_crawl_job(
-            job_id,
-            status="completed",
-            pages_found=res["pages_found"],
-            pages_indexed=res["pages_indexed"],
-            pages_skipped=res["pages_skipped"],
-        )
-    except Exception as e:
-        tenancy.update_crawl_job(job_id, status="failed", error=sanitize_error(str(e)))
+def _normalize_page_url(url: str) -> str | None:
+    from urllib.parse import urldefrag, urlparse
+    if not url:
+        return None
+    clean, _ = urldefrag(url.strip())
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    path = parsed.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    netloc = parsed.hostname.lower()
+    if parsed.port and parsed.port not in (80, 443):
+        netloc = f"{netloc}:{parsed.port}"
+    return f"{parsed.scheme.lower()}://{netloc}{path}"
 
 
-@app.post("/v1/bots/{bot_id}/crawl", dependencies=[Depends(require_module("website_bot"))])
-def start_bot_crawl(bot_id: str, req: CrawlRequest, request: Request):
-    ctx = _resolve_admin_context(request)
-    target = ctx["tenant_id"] if ctx else req.tenant_id
-    if not target:
-        raise HTTPException(status_code=400, detail="tenant_id is required")
-    if ctx and req.tenant_id and req.tenant_id != ctx["tenant_id"]:
-        raise HTTPException(status_code=403, detail="Cross-tenant access denied")
-    if not tenancy.get_bot(target, bot_id):
-        raise HTTPException(status_code=404, detail="Bot not found for this tenant")
-    from app.services.crawler_service import normalize_crawl_url
-    from app.services.scraper_service import _is_safe_url
-    start_norm = normalize_crawl_url(req.start_url)
-    if not start_norm:
-        raise HTTPException(status_code=400, detail="Invalid start_url (must be http:// or https://)")
-    if not _is_safe_url(start_norm):
-        raise HTTPException(status_code=400, detail="URL blocked by safety policy (public http/https URLs only)")
-
-    job = tenancy.create_crawl_job(target, bot_id, start_norm)
-    if req.sync:
-        _execute_crawl_job(job["id"], target, bot_id, req)
-        return {"job": tenancy.get_crawl_job(target, bot_id, job["id"])}
-    t = threading.Thread(target=_execute_crawl_job, args=(job["id"], target, bot_id, req), daemon=True)
-    t.start()
-    return {"job": job}
-
-
-@app.get("/v1/bots/{bot_id}/crawl/{job_id}")
-def get_bot_crawl_status(bot_id: str, job_id: str, request: Request, tenant_id: str | None = Query(None)):
-    ctx = _resolve_admin_context(request)
-    target = ctx["tenant_id"] if ctx else tenant_id
-    if not target:
-        raise HTTPException(status_code=400, detail="tenant_id is required")
-    job = tenancy.get_crawl_job(target, bot_id, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Crawl job not found")
-    return {"job": job}
-
-
-@app.get("/v1/bots/{bot_id}/pages")
+@app.get("/v1/bots/{bot_id}/pages", dependencies=[Depends(require_module("website_bot"))])
 def list_bot_pages_route(bot_id: str, request: Request, tenant_id: str | None = Query(None)):
     ctx = _resolve_admin_context(request)
     target = ctx["tenant_id"] if ctx else tenant_id
@@ -1775,8 +1656,7 @@ def _prepare_widget_turn(req: WidgetChatRequest, request: Request):
 
         # If visitor is viewing a crawled page, include a brief excerpt for page-aware answers
         if req.page_url:
-            from app.services.crawler_service import normalize_crawl_url
-            norm_page = normalize_crawl_url(req.page_url)
+            norm_page = _normalize_page_url(req.page_url)
             if norm_page:
                 pg_row = tenancy.get_bot_page_by_url(tenant["id"], bot_info["id"], norm_page)
                 if pg_row:

@@ -92,12 +92,9 @@ class TestInstallerAndCli(unittest.TestCase):
     def test_website_bot_module_gating(self):
         client = TestClient(main_mod.app)
         with patch.dict(os.environ, {"DOREMON_ENABLED_MODULES": "chat"}):
-            self.assertEqual(client.get("/portal").status_code, 403)
+            self.assertEqual(client.get("/v1/bots/test_bot/pages").status_code, 403)
         with patch.dict(os.environ, {"DOREMON_ENABLED_MODULES": "chat,website_bot"}):
-            self.assertEqual(client.get("/portal").status_code, 200)
-            self.assertIn("p-crawl-btn", client.get("/").text)
-            self.assertEqual(client.get("/models").status_code, 404)
-            self.assertEqual(client.get("/ready").status_code, 200)
+            self.assertEqual(client.get("/v1/bots/test_bot/pages").status_code, 400)
 
     def test_server_init_and_bootstrap_admin(self):
         rc = cli_entry.main([

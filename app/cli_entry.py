@@ -104,7 +104,7 @@ def cmd_setup(args) -> int:
     print("  doremon doctor   # verify environment & installed packages")
     print("  doremon start    # start web UI (http://127.0.0.1:8000)")
     if "website_bot" in modules:
-        print("  open http://127.0.0.1:8000/portal for the Website Bot wizard")
+        print("  use standalone website_bot/ for website inquiry chatbots (http://127.0.0.1:8100/admin)")
     return 0
 
 
@@ -288,90 +288,11 @@ def cmd_server(args) -> int:
             return 1
 
     if action == "quick-bot":
-        from urllib.parse import urlparse
-        from app.core.tenancy import TenancyStore
-        from app.core.widget_installer import build_snippet, inject_widget_into_site
-        from app.services.crawler_service import crawl_website, normalize_crawl_url
-
-        start_norm = normalize_crawl_url(args.url)
-        if not start_norm:
-            print(_c("Invalid --url (must be http:// or https://)", _RED))
-            return 1
-        origin_host = f"{urlparse(start_norm).scheme}://{urlparse(start_norm).netloc}"
-        name = args.name or urlparse(start_norm).hostname or "Website Bot"
-        db_path = args.db_path or os.path.join(root, "data", "doremon.db")
-        store = TenancyStore(db_path=db_path)
-        try:
-            tenant = store.create_tenant(
-                name=name,
-                plan="starter",
-                allowed_modules=["chat", "rag", "website_bot"],
-                allowed_origins=[args.origin or origin_host],
-            )
-            bot = store.create_bot(
-                tenant_id=tenant["id"],
-                name=name,
-                model=args.model,
-                strict_rag=True,
-                fallback_message=f"I don't see that on {name}'s site yet.",
-            )
-            if args.byok_key:
-                store.save_tenant_provider_key(
-                    tenant_id=tenant["id"],
-                    provider_name=args.byok_provider,
-                    provider_type=args.byok_type,
-                    api_key=args.byok_key,
-                    base_url=args.byok_base_url or None,
-                )
-            if not args.skip_crawl:
-                pages_dir = os.path.join(root, "uploads", "bots", tenant["id"], bot["id"], "pages")
-                res = crawl_website(start_norm, pages_dir=pages_dir, max_pages=args.max_pages)
-                for pg in res["pages"]:
-                    store.upsert_bot_page(
-                        tenant["id"], bot["id"], pg["url"], pg["title"],
-                        pg["filename"], pg["content_hash"], pg["chars"],
-                    )
-                print(f"Crawled: {res['pages_indexed']} indexed, {res['pages_skipped']} unchanged")
-
-            wkey = store.create_api_key(tenant["id"], key_type="widget", name="quick-bot", bot_id=bot["id"])
-            server_url = args.server or f"http://127.0.0.1:{args.port}"
-            print(f"TENANT_ID={tenant['id']}")
-            print(f"BOT_ID={bot['id']}")
-            print(f"WIDGET_KEY={wkey['api_key']}")
-            print("\nEmbed snippet:")
-            print(build_snippet(server_url, wkey["api_key"], platform="html"))
-            if args.inject:
-                info = inject_widget_into_site(args.inject, server_url, wkey["api_key"])
-                print(_c(f"Injected into {info['file']}", _GREEN))
-            return 0
-        finally:
-            store.close()
-
-    return 1
-
-
-def cmd_widget(args) -> int:
-    from app.core.widget_installer import build_snippet, inject_widget_into_site
-    if args.action == "inject":
-        try:
-            res = inject_widget_into_site(args.path, args.server, args.key, dry_run=args.dry_run)
-        except (ValueError, FileNotFoundError) as e:
-            print(_c(str(e), _RED))
-            return 1
-        if res["already_installed"]:
-            print(_c(f"Already installed in {res['file']}", _AMBER))
-        elif res.get("dry_run"):
-            print(_c(f"[dry-run] Would inject widget into {res['file']}", _GREEN))
-        else:
-            print(_c(f"Injected widget into {res['file']}", _GREEN))
+        print(_c("Local bot injection has been replaced by the standalone website_bot/ service.", _AMBER))
+        print("Start it with: uvicorn website_bot.main:app --host 127.0.0.1 --port 8100")
+        print("Then open http://127.0.0.1:8100/admin to create your client/job/inquiry bot.")
         return 0
-    if args.action == "snippet":
-        try:
-            print(build_snippet(args.server, args.key, platform=args.platform))
-            return 0
-        except ValueError as e:
-            print(_c(str(e), _RED))
-            return 1
+
     return 1
 
 
@@ -429,34 +350,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv_st.add_argument("--dir")
     p_srv_st.add_argument("--port", type=int, default=8000)
 
-    p_srv_qb = srv_sub.add_parser("quick-bot", help="Create tenant, bot, crawl site, and emit embed snippet")
-    p_srv_qb.add_argument("--url", required=True)
-    p_srv_qb.add_argument("--name", default="")
-    p_srv_qb.add_argument("--origin", default="")
-    p_srv_qb.add_argument("--model", default="auto")
-    p_srv_qb.add_argument("--server", default="")
-    p_srv_qb.add_argument("--port", type=int, default=8000)
-    p_srv_qb.add_argument("--max-pages", type=int, default=25)
-    p_srv_qb.add_argument("--byok-provider", default="groq")
-    p_srv_qb.add_argument("--byok-type", default="openai_compatible")
-    p_srv_qb.add_argument("--byok-base-url", default="https://api.groq.com/openai/v1")
-    p_srv_qb.add_argument("--byok-key", default="")
-    p_srv_qb.add_argument("--skip-crawl", action="store_true")
-    p_srv_qb.add_argument("--inject", default="", help="Optional local site directory to inject widget into")
-    p_srv_qb.add_argument("--dir")
-    p_srv_qb.add_argument("--db-path")
-
-    p_wid = sub.add_parser("widget", help="Auto-inject or generate website widget snippets")
-    wid_sub = p_wid.add_subparsers(dest="action", required=True)
-    p_winj = wid_sub.add_parser("inject", help="Insert widget script tag into HTML/Vite/Next.js project")
-    p_winj.add_argument("path", help="Site directory or HTML/layout file")
-    p_winj.add_argument("--server", required=True, help="Doremon server URL (e.g. https://bot.example.com)")
-    p_winj.add_argument("--key", required=True, help="Widget key (pk_live_...)")
-    p_winj.add_argument("--dry-run", action="store_true")
-    p_wsnip = wid_sub.add_parser("snippet", help="Print platform-specific embed snippet")
-    p_wsnip.add_argument("--server", required=True)
-    p_wsnip.add_argument("--key", required=True)
-    p_wsnip.add_argument("--platform", default="html", choices=["html", "nextjs", "wordpress", "shopify", "gtm"])
+    p_srv_qb = srv_sub.add_parser("quick-bot", help="Print standalone website_bot launch instructions")
+    p_srv_qb.add_argument("--url", required=False, default="")
 
     sub.add_parser("chat", help="Launch terminal chat client")
     return parser
@@ -477,8 +372,6 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_update(args)
     if args.command == "server":
         return cmd_server(args)
-    if args.command == "widget":
-        return cmd_widget(args)
     if args.command == "chat":
         return cmd_chat(args)
     parser.print_help()
